@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from .conflict_manager import _remove_flags
 from .models import PresetScanConfig
 from .preset_library import PRESET_CATALOGUE
 
 
-def _extract_timing_level(flag: str) -> int:
+def _extract_timing_level(flag: str) -> int | None:
     if not flag.startswith("-T") or len(flag) <= 2:
-        return 0
+        return None
     suffix = flag[2:]
-    return int(suffix) if suffix.isdigit() else 0
+    return int(suffix) if suffix.isdigit() else None
 
 
 class PresetCollection(BaseModel):
@@ -83,13 +84,23 @@ class PresetManager:
         if "-sS" in combined and "-sT" in combined:
             combined = [f for f in combined if f != "-sS"]
 
-        # -sn: host-discovery only, no port-scan phase — silently drop -p* flags
+        if "-sT" in combined:
+            combined = _remove_flags(combined, "-f", "-ff", "--mtu")
+
+        # -sn: host-discovery only, no port-scan phase — drop port-selection flags + args
         if "-sn" in combined:
-            combined = [f for f in combined if not f.startswith("-p")]
+            combined = _remove_flags(combined, "-p", "-p-", "-F", "--top-ports", "-sV", "-sC")
 
-        valid_timings = [f for f in combined if _extract_timing_level(f) > 0]
+        valid_timings = [
+            (lvl, f)
+            for f in combined
+            if (lvl := _extract_timing_level(f)) is not None
+        ]
         if valid_timings:
-            combined = [f for f in combined if not (f.startswith("-T") and _extract_timing_level(f) > 0)]
-            combined.append(max(valid_timings, key=_extract_timing_level))
+            combined = [f for f in combined if _extract_timing_level(f) is None]
+            combined.append(max(valid_timings, key=lambda item: item[0])[1])
 
-        return preset.model_copy(update={"flags": combined})
+        updates: dict[str, object] = {"flags": combined}
+        if "-sn" in combined:
+            updates["requires_ports"] = False
+        return preset.model_copy(update=updates)

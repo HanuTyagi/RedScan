@@ -1,3 +1,12 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
+.venv/
+.coverage
+coverage.xml
+htmlcov/
+cov_annotate/
+.agent/
+.agents/
+skills-lock.json

@@ -53,15 +53,13 @@ class HeuristicState:
 # ==========================================
 # CORE PORT PROBE
 # ==========================================
-async def probe_port(host, port, state, sem):
+async def probe_port(host, port, state, sem=None):
     """Attempts a TCP connection to (host, port). Updates shared state."""
-    # Count the attempt BEFORE acquiring the semaphore so the display
-    # task sees progress even if we're queued waiting for a slot.
     async with state.lock:
         state.tick_attempts  += 1
         state.total_attempts += 1
 
-    async with sem:
+    async def _attempt():
         timed_out = False
         try:
             _, writer = await asyncio.wait_for(
@@ -89,6 +87,12 @@ async def probe_port(host, port, state, sem):
             async with state.lock:
                 state.tick_timeouts  += 1
                 state.total_timeouts += 1
+
+    if sem is not None:
+        async with sem:
+            await _attempt()
+    else:
+        await _attempt()
 
 
 # ==========================================
@@ -156,6 +160,8 @@ async def run_probe(target, start_port=1, end_port=65535):
     Full async probe coroutine.
     Returns (sorted open_ports, suggested_nmap_timing, avg_concurrency).
     """
+    if start_port < 1 or end_port > 65535 or start_port > end_port:
+        raise ValueError(f"Invalid port range: {start_port}-{end_port} (must be 1..65535)")
     ports = list(range(start_port, end_port + 1))
     total = len(ports)
     state = HeuristicState(INITIAL_CONCURRENCY)
@@ -165,35 +171,47 @@ async def run_probe(target, start_port=1, end_port=65535):
     print(f"  Ports {start_port}-{end_port}  |  Initial Concurrency: {INITIAL_CONCURRENCY}")
     print(f"{'='*60}\n")
 
-    # Dynamic semaphore that adjusts based on rate controller
-    # We use a higher initial limit and control actual concurrency via the rate controller
-    sem = asyncio.Semaphore(MAX_CONCURRENCY)
-
     # Background tasks
     ctrl_task = asyncio.create_task(heuristic_controller(state))
     disp_task = asyncio.create_task(progress_display(state, total))
 
-    # Schedule all probe coroutines; Semaphore gates how many run at once.
-    # We chunk them in batches with a yield between each batch so the
-    # display and heuristic tasks get event-loop time during fast scans.
-    BATCH_SIZE = 500
-    for i in range(0, len(ports), BATCH_SIZE):
-        batch = [probe_port(target, p, state, sem) for p in ports[i:i+BATCH_SIZE]]
-        await asyncio.gather(*batch)
-        await asyncio.sleep(0)  # yield to display + heuristic tasks
+    # Maintain an active task pool capped dynamically at state.concurrency.
+    ports_iter = iter(ports)
+    in_flight = set()
+    exhausted = False
+    try:
+        while not exhausted or in_flight:
+            while not exhausted and len(in_flight) < state.concurrency:
+                try:
+                    p = next(ports_iter)
+                except StopIteration:
+                    exhausted = True
+                    break
+                in_flight.add(asyncio.create_task(probe_port(target, p, state)))
+            if in_flight:
+                _, in_flight = await asyncio.wait(
+                    in_flight,
+                    timeout=0.05,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+    finally:
+        for task in in_flight:
+            task.cancel()
+        if in_flight:
+            await asyncio.gather(*in_flight, return_exceptions=True)
 
-    # Teardown
-    state.done = True
-    ctrl_task.cancel()
-    disp_task.cancel()
-    try:
-        await ctrl_task
-    except asyncio.CancelledError:
-        pass
-    try:
-        await disp_task
-    except asyncio.CancelledError:
-        pass
+        # Teardown
+        state.done = True
+        ctrl_task.cancel()
+        disp_task.cancel()
+        try:
+            await ctrl_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await disp_task
+        except asyncio.CancelledError:
+            pass
 
     # Compute suggested timing
     if state.concurrency_log:
@@ -212,7 +230,7 @@ async def run_probe(target, start_port=1, end_port=65535):
 def launch_probe(target, start_port=1, end_port=65535):
     """
     Synchronous wrapper. Runs the async probe and returns results.
-    Returns (open_ports: list[int], timing_flag: str).
+    Returns (open_ports: list[int], timing_flag: str, avg_concurrency: int).
     """
     try:
         return asyncio.run(run_probe(target, start_port, end_port))

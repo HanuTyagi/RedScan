@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from redscan.preset_library import ScanPreset
+from redscan.utils import atomic_write_text
 
 _DEFAULT_COMMUNITY_PATH = Path.home() / ".redscan_community_presets.json"
 
@@ -65,9 +66,7 @@ def export_presets(presets: list[ScanPreset], path: Path) -> None:
         If the parent directory is not writable.
     """
     data = [_preset_to_dict(p) for p in presets]
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(data, indent=2))
 
 
 def import_presets(path: Path) -> list[ScanPreset]:
@@ -92,7 +91,7 @@ def import_presets(path: Path) -> list[ScanPreset]:
     ValueError
         If one or more preset records fail schema validation.
     """
-    raw: Any = json.loads(path.read_text())
+    raw: Any = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, list):
         raise ValueError("Preset file must contain a JSON array at the top level.")
 

@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import queue
+import shlex
 import threading
 import time
 import tkinter as tk
-from typing import Any, Callable
+import tkinter.messagebox as messagebox
+from typing import Any, Callable, cast
 
 import customtkinter as ctk
 
@@ -29,11 +32,21 @@ from gui.styles import (
     FONT_H1, FONT_H2, FONT_MONO_SM, FONT_SMALL, PAD, PAD_S,
     TEXT_MUTED, TEXT_SUCCESS,
 )
-from redscan.models import DiscoveryConfig, DiscoveryStats, Endpoint, ProbeResult
-from redscan.preset_library import PRESET_CATALOGUE
+from redscan.models import (
+    _PROFILE_DEFAULTS,
+    DiscoveryConfig,
+    DiscoveryStats,
+    Endpoint,
+    ProbeResult,
+    ProbeType,
+    ScanProfile,
+)
+from redscan.preset_library import PRESET_CATALOGUE, ScanPreset
+from redscan.reporting import generate_html_report, generate_markdown_report
 from redscan.smart_scan import SmartScanModule
+from redscan.utils import expand_targets, is_privileged_user
 
-# ── Timing recommendation ────────────────────────────────────────────────────
+# ── Timing & condition descriptions ──────────────────────────────────────────
 
 _T_LEVELS: list[tuple[float | None, str, str]] = [
     (5.0,   "T5", "Insane — very fast LAN (RTT < 5 ms)"),
@@ -43,8 +56,34 @@ _T_LEVELS: list[tuple[float | None, str, str]] = [
     (None,  "T1", "Sneaky — congested / long-haul (RTT > 300 ms)"),
 ]
 
+_PROFILE_LABEL_TO_KEY: dict[str, ScanProfile] = {
+    "Auto": "auto",
+    "Stealth": "stealth",
+    "Balanced": "balanced",
+    "Aggressive": "aggressive",
+    "Polite": "polite",
+}
 
-def _recommend_timing(rtt_ms: float | None) -> tuple[str, str]:
+_CONDITION_DESCRIPTIONS: dict[str, str] = {
+    "lan": "Fast LAN (<5 ms RTT) — high link capacity detected",
+    "metro": "Metro / Regional (5–35 ms RTT) — clean path",
+    "wan": "Internet WAN (35–150 ms RTT) — moderate latency",
+    "high_latency": "High-Latency WAN (>150 ms RTT) — extended RTO",
+    "congested": "Congested Path — queuing latency inflation detected",
+    "rate_limited": "Rate-Limited / IPS Drops — conservative pacing active",
+    "unknown": "No RTT replies observed (filtered or all-timeout)",
+}
+
+
+def _recommend_timing(
+    rtt_ms: float | None,
+    stats: DiscoveryStats | None = None,
+) -> tuple[str, str]:
+    if stats is not None:
+        t_lvl = stats.recommended_nmap_timing
+        cond = stats.network_profile
+        cond_desc = _CONDITION_DESCRIPTIONS.get(cond, cond)
+        return t_lvl, cond_desc
     if rtt_ms is None:
         return "T3", "Normal (no RTT data available)"
     for threshold, level, desc in _T_LEVELS:
@@ -146,6 +185,9 @@ class _LabeledSlider(ctk.CTkFrame):
     def value(self) -> float:
         return self._var.get()
 
+    def set(self, val: float) -> None:
+        self._var.set(val)
+
 
 # ── Main view ────────────────────────────────────────────────────────────────
 
@@ -156,7 +198,7 @@ class SmartScanView(ctk.CTkFrame):
     def __init__(
         self,
         master: ctk.CTk | ctk.CTkFrame,
-        on_hosts_discovered: Callable[[list[dict[str, int | str]], float], None],
+        on_hosts_discovered: Callable[[list[dict[str, Any]], float], None],
         on_run_nmap_command: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(master, fg_color="transparent")
@@ -164,7 +206,9 @@ class SmartScanView(ctk.CTkFrame):
         self._on_run_nmap = on_run_nmap_command
         self._running = False
         self._adv_visible = False
+        self._ui_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._build()
+        self._poll_ui_events()
 
     # ── Build ─────────────────────────────────────────────────────────────────
 
@@ -184,10 +228,7 @@ class SmartScanView(ctk.CTkFrame):
         ).pack(fill="x", padx=PAD, pady=(0, PAD_S))
 
         # Root privilege warning ──────────────────────────────────────────────
-        try:
-            is_root = os.geteuid() == 0
-        except AttributeError:
-            is_root = True  # Windows — skip check
+        is_root = is_privileged_user()
 
         if not is_root:
             warn = ctk.CTkFrame(self, fg_color="#2a1a0a", corner_radius=6)
@@ -217,15 +258,39 @@ class SmartScanView(ctk.CTkFrame):
         cfg_frame.grid(row=0, column=0, sticky="nsew", padx=(0, PAD_S))
 
         # Basic parameters (always visible)
+        self._profile_var    = tk.StringVar(value="Auto")
         self._target_var     = tk.StringVar(value="192.168.1.0/24")
+        self._exclude_var    = tk.StringVar(value="")
         self._port_mode_var  = tk.StringVar(value="Common")
         self._port_custom_var = tk.StringVar(value="22,80,443,8080")
-        self._calib_host_var = tk.StringVar(value="8.8.8.8")
+        self._calib_host_var = tk.StringVar(value="")
         self._calib_port_var = tk.IntVar(value=53)
 
-        self._add_field(cfg_frame, "Target(s) (CIDR / IPv6 prefix / comma-separated IPs):", self._target_var,
-            "e.g. 192.168.1.0/24, 10.0.0.1,10.0.0.2, or 2001:db8::/64.  "
-            "The scanner probes every target IP × port combination.")
+        ctk.CTkLabel(cfg_frame, text="Scan Strategy / Profile:", font=FONT_SMALL, anchor="w").pack(
+            fill="x", padx=PAD_S, pady=(PAD_S, 0))
+        ctk.CTkSegmentedButton(
+            cfg_frame,
+            values=list(_PROFILE_LABEL_TO_KEY),
+            variable=self._profile_var,
+            command=self._on_profile_change,
+        ).pack(fill="x", padx=PAD_S, pady=(2, 0))
+        ctk.CTkLabel(
+            cfg_frame,
+            text=(
+                "Auto: target-aware pacing & dynamic RTT timeouts.  "
+                "Stealth: low per-host pps, high jitter & shuffled/interleaved order.  "
+                "Polite: conservative rate for fragile hosts.  "
+                "Aggressive: fast LAN/congested-aware throughput."
+            ),
+            font=("Segoe UI", 9), text_color=TEXT_MUTED,
+            wraplength=310, justify="left", anchor="w",
+        ).pack(fill="x", padx=PAD_S, pady=(2, PAD_S))
+
+        self._add_field(cfg_frame, "Target(s) (CIDR / range / comma-separated IPs):", self._target_var,
+            "e.g. 192.168.1.0/24, 10.0.0.1-50, or 2001:db8::/64.  "
+            "The scanner interleaves across hosts to minimize per-IP burst detection.")
+        self._add_field(cfg_frame, "Exclude Target(s) (optional):", self._exclude_var,
+            "Out-of-scope IPs, CIDRs, or ranges to never probe (e.g. 192.168.1.1,10.0.0.0/28).")
 
         # Port selector ───────────────────────────────────────────────────────
         ctk.CTkLabel(cfg_frame, text="Ports to probe:", font=FONT_SMALL, anchor="w").pack(
@@ -254,12 +319,11 @@ class SmartScanView(ctk.CTkFrame):
             self._port_custom_container, textvariable=self._port_custom_var, font=FONT_SMALL,
         )
         # Hidden by default (mode starts at "Common")
-        self._add_field(cfg_frame, "Calibration Host (leave blank to disable):", self._calib_host_var,
-            "A reliable always-reachable host used to measure RTT and calibrate the probe "
-            "rate.  Use 8.8.8.8 for internet scans or your LAN gateway for internal scans.")
+        self._add_field(cfg_frame, "Upstream Calibration Anchor (blank = target-aware auto):", self._calib_host_var,
+            "Optional external host/gateway to detect local uplink congestion.  "
+            "Leave blank to calibrate RTT, jitter, and drops strictly from target traffic.")
         self._add_field(cfg_frame, "Calibration Port:", self._calib_port_var,
-            "Port on the calibration host to connect to.  Port 53 (DNS) is universally "
-            "reachable and gives a fast response.")
+            "Port on the optional calibration anchor to probe (e.g. 53 or 80).")
 
         ctk.CTkFrame(cfg_frame, height=1, fg_color="#2a4a6a").pack(fill="x", pady=PAD)
 
@@ -278,12 +342,12 @@ class SmartScanView(ctk.CTkFrame):
         ctk.CTkLabel(self._adv_frame, text="Rate Controller", font=FONT_H2, anchor="w").pack(
             fill="x", padx=PAD_S)
 
-        self._s_r_min   = _LabeledSlider(self._adv_frame, "R_min (probes/s)",  1,   500,  50, "{:.0f}",
+        self._s_r_min   = _LabeledSlider(self._adv_frame, "R_min (probes/s)",  1,   500,  10, "{:.0f}",
             "Minimum probe rate enforced after AIMD backoffs.  Keep ≥ 5 for reasonable throughput.")
-        self._s_r_max   = _LabeledSlider(self._adv_frame, "R_max (probes/s)", 10, 20000, 20000, "{:.0f}",
+        self._s_r_max   = _LabeledSlider(self._adv_frame, "R_max (probes/s)", 10, 20000, 10000, "{:.0f}",
             "Hard cap on probe rate.  Increase for fast LANs; lower for congested links or stealth.")
-        self._s_r_init  = _LabeledSlider(self._adv_frame, "Initial Rate",      1,  20000, 2000, "{:.0f}",
-            "Probe rate before the first calibration RTT sample arrives.  100–150 is safe for most networks.")
+        self._s_r_init  = _LabeledSlider(self._adv_frame, "Initial Rate",      1,  20000, 150, "{:.0f}",
+            "Probe rate before initial RTT telemetry settles.  25–150 prevents initial packet bursts.")
         self._s_alpha   = _LabeledSlider(self._adv_frame, "EWMA α (smoothing)", 0.01, 0.99, 0.2,
             "Controls how quickly filtered RTT tracks new samples.  Higher = more reactive; lower = smoother.")
         self._s_delta   = _LabeledSlider(self._adv_frame, "δ RTT target margin (ms)", 0, 20, 3, "{:.1f}",
@@ -295,21 +359,28 @@ class SmartScanView(ctk.CTkFrame):
         self._s_kd      = _LabeledSlider(self._adv_frame, "Kd (derivative gain)",    0, 0.1, 0.01,
             "Derivative term dampens rapid RTT changes.  Helps with sudden RTT spikes; too high amplifies noise.")
         self._s_beta    = _LabeledSlider(self._adv_frame, "β AIMD backoff factor",   0.1, 0.95, 0.5,
-            "Multiplicative decrease on loss: new_rate = β × rate.  0.5 = classic TCP backoff.")
-        self._s_loss_w  = _LabeledSlider(self._adv_frame, "Loss window (s)",         0.5, 30, 2, "{:.1f}",
-            "Rolling window over which calibration timeouts are counted.  Shorter = more reactive.")
-        self._s_loss_thr= _LabeledSlider(self._adv_frame, "Loss threshold (count)",  1, 50, 5,  "{:.0f}",
-            "Calibration timeouts within the loss window that trigger AIMD backoff.  Lower = more sensitive.")
-        self._s_timeout = _LabeledSlider(self._adv_frame, "Connect timeout (s)",     0.05, 5, 0.5,
-            "How long to wait for a TCP connection before calling it a timeout.  Increase for slow hosts.")
-        self._s_calib_n = _LabeledSlider(self._adv_frame, "Calibration ratio N",     1, 512, 64, "{:.0f}",
-            "One calibration probe is sent for every N target probes.  Lower = more RTT updates (more overhead).")
+            "Multiplicative decrease on loss / throttling: new_rate = β × rate.")
+        self._s_loss_w  = _LabeledSlider(self._adv_frame, "Loss window (s)",         0.5, 30, 10.0, "{:.1f}",
+            "Rolling window over which calibration/rate-limit events are counted.")
+        self._s_loss_thr= _LabeledSlider(self._adv_frame, "Loss threshold (count)",  1, 50, 2,  "{:.0f}",
+            "Loss/throttling events within the loss window that trigger AIMD backoff.")
+        self._s_timeout = _LabeledSlider(self._adv_frame, "Connect timeout (s)",     0.05, 5, 0.6,
+            "Initial fallback timeout before per-target SRTT+4*RTTVAR timeout calibration engages.")
+        self._s_calib_n = _LabeledSlider(self._adv_frame, "Calibration ratio N",     1, 512, 256, "{:.0f}",
+            "Optional anchor probe every N target probes when an upstream anchor host is set.")
+        self._s_jitter  = _LabeledSlider(self._adv_frame, "Timing jitter ratio",     0.0, 0.80, 0.25, "{:.2f}",
+            "Randomizes inter-probe intervals (±ratio) to break periodic IDS timing signatures.")
+        self._s_per_host = _LabeledSlider(self._adv_frame, "Per-host max pps (0=Auto)", 0, 500, 0, "{:.0f}",
+            "Caps probes/sec against any single target IP.  0 = automatic per strategy & host count.")
+        self._s_cooldown = _LabeledSlider(self._adv_frame, "Backoff cooldown (s)",   0.0, 15.0, 2.0, "{:.1f}",
+            "Recovery hold after firewall rate-limit or loss detection before ramping speed back up.")
 
         for sl in [
             self._s_r_min, self._s_r_max, self._s_r_init,
             self._s_alpha, self._s_delta,
             self._s_kp, self._s_ki, self._s_kd, self._s_beta,
             self._s_loss_w, self._s_loss_thr, self._s_timeout, self._s_calib_n,
+            self._s_jitter, self._s_per_host, self._s_cooldown,
         ]:
             sl.pack(fill="x", padx=PAD_S, pady=1)
 
@@ -322,10 +393,7 @@ class SmartScanView(ctk.CTkFrame):
         ctk.CTkLabel(self._adv_frame, text="Probe Type:", font=FONT_SMALL, anchor="w").pack(
             fill="x", padx=PAD_S, pady=(PAD_S, 0))
         self._probe_type_var = tk.StringVar(value="tcp_connect")
-        try:
-            is_root_val = os.geteuid() == 0
-        except AttributeError:
-            is_root_val = True
+        is_root_val = is_privileged_user()
 
         probe_values = ["tcp_connect", "udp", "icmp", "tcp_syn"] if is_root_val else ["tcp_connect", "udp", "icmp"]
         
@@ -369,15 +437,14 @@ class SmartScanView(ctk.CTkFrame):
 
         self._host_prefilter_var = tk.BooleanVar(value=False)
         ctk.CTkCheckBox(
-            self._adv_frame, text="Host-up prefilter (ICMP ping sweep)",
+            self._adv_frame, text="Host-up prefilter (quiet liveness check)",
             variable=self._host_prefilter_var, fg_color=ACCENT, hover_color=ACCENT_HOVER,
         ).pack(padx=PAD_S, pady=(PAD_S, 0), anchor="w")
         ctk.CTkLabel(
             self._adv_frame,
             text=(
-                "Before port scanning, pings every host in the target list to confirm it is "
-                "up.  Eliminates wasted probes against offline hosts but adds an extra sweep "
-                "round.  Requires ICMP to be unblocked on the network."
+                "Confirms reachable hosts before probing ports.  Uses quiet TCP port checks "
+                "in Stealth strategy and ICMP + TCP fallback otherwise."
             ),
             font=("Segoe UI", 9), text_color=TEXT_MUTED,
             justify="left", anchor="w", wraplength=310,
@@ -391,8 +458,53 @@ class SmartScanView(ctk.CTkFrame):
         ctk.CTkLabel(
             self._adv_frame,
             text=(
-                "Reorders the port list so the most commonly open ports (e.g. 80, 443, 22) "
-                "are probed first.  Helps surface interesting findings early in long scans."
+                "Prioritizes historically and commonly open ports first so key findings "
+                "surface early in long scans."
+            ),
+            font=("Segoe UI", 9), text_color=TEXT_MUTED,
+            justify="left", anchor="w", wraplength=310,
+        ).pack(fill="x", padx=PAD_S, pady=(0, PAD_S))
+
+        self._randomize_order_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            self._adv_frame, text="Host-interleaved & shuffled order (anti-IDS)",
+            variable=self._randomize_order_var, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        ).pack(padx=PAD_S, pady=(0, 0), anchor="w")
+        ctk.CTkLabel(
+            self._adv_frame,
+            text=(
+                "Interleaves probes round-robin across targets and shuffles ports within "
+                "priority tiers to avoid predictable sequential bursts."
+            ),
+            font=("Segoe UI", 9), text_color=TEXT_MUTED,
+            justify="left", anchor="w", wraplength=310,
+        ).pack(fill="x", padx=PAD_S, pady=(0, PAD_S))
+
+        self._adaptive_timeout_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            self._adv_frame, text="Adaptive per-target timeout (SRTT + 4*RTTVAR)",
+            variable=self._adaptive_timeout_var, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        ).pack(padx=PAD_S, pady=(0, 0), anchor="w")
+        ctk.CTkLabel(
+            self._adv_frame,
+            text=(
+                "Dynamically tunes socket timeouts per target host from observed RTT and jitter "
+                "instead of relying on a fixed timeout."
+            ),
+            font=("Segoe UI", 9), text_color=TEXT_MUTED,
+            justify="left", anchor="w", wraplength=310,
+        ).pack(fill="x", padx=PAD_S, pady=(0, PAD_S))
+
+        self._grab_banners_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            self._adv_frame, text="Grab service banners & TLS certs",
+            variable=self._grab_banners_var, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        ).pack(padx=PAD_S, pady=(0, 0), anchor="w")
+        ctk.CTkLabel(
+            self._adv_frame,
+            text=(
+                "Non-intrusively reads initial service greetings, HTTP Server headers, and TLS "
+                "certificate metadata on open TCP ports."
             ),
             font=("Segoe UI", 9), text_color=TEXT_MUTED,
             justify="left", anchor="w", wraplength=310,
@@ -450,11 +562,12 @@ class SmartScanView(ctk.CTkFrame):
         # Stat cards ──────────────────────────────────────────────────────────
         cards = ctk.CTkFrame(right, fg_color="transparent")
         cards.grid(row=0, column=0, sticky="ew")
-        self._card_rate    = self._stat_card(cards, "Current Rate", "—")
-        self._card_rtt     = self._stat_card(cards, "Filtered RTT", "—")
-        self._card_open    = self._stat_card(cards, "Open Ports", "0")
-        self._card_total   = self._stat_card(cards, "Probes Sent", "0")
-        self._card_dropped = self._stat_card(cards, "Timeouts", "0")
+        self._card_rate      = self._stat_card(cards, "Current Rate", "—")
+        self._card_rtt       = self._stat_card(cards, "Filtered RTT", "—")
+        self._card_condition = self._stat_card(cards, "Condition", "AUTO")
+        self._card_open      = self._stat_card(cards, "Open Ports", "0")
+        self._card_total     = self._stat_card(cards, "Probes Sent", "0")
+        self._card_dropped   = self._stat_card(cards, "Timeouts", "0")
 
         # Rate mini-chart ─────────────────────────────────────────────────────
         chart_frame = ctk.CTkFrame(right, fg_color=BG_SECONDARY, corner_radius=CARD_CORNER)
@@ -514,12 +627,20 @@ class SmartScanView(ctk.CTkFrame):
             part = part.strip()
             if "-" in part:
                 try:
-                    a, b = part.split("-", 1)
-                    ports.extend(range(int(a), int(b) + 1))
+                    a_s, b_s = part.split("-", 1)
+                    a, b = int(a_s), int(b_s)
+                    if a > b:
+                        a, b = b, a
+                    a = max(1, a)
+                    b = min(65535, b)
+                    if a <= b:
+                        ports.extend(range(a, b + 1))
                 except (ValueError, TypeError):
                     pass
             elif part.isdigit():
-                ports.append(int(part))
+                p = int(part)
+                if 1 <= p <= 65535:
+                    ports.append(p)
         return ports or [80]
 
     # ── Advanced toggle ───────────────────────────────────────────────────────
@@ -538,7 +659,7 @@ class SmartScanView(ctk.CTkFrame):
 
     def _add_field(
         self,
-        parent: ctk.CTkFrame,
+        parent: ctk.CTkFrame | ctk.CTkScrollableFrame,
         label: str,
         var: tk.Variable,
         desc: str = "",
@@ -562,17 +683,44 @@ class SmartScanView(ctk.CTkFrame):
         lbl.pack(padx=PAD, pady=(0, PAD_S))
         return lbl
 
+    def _on_profile_change(self, label: str) -> None:
+        key = _PROFILE_LABEL_TO_KEY.get(label, "auto")
+        defaults = _PROFILE_DEFAULTS.get(key, {})
+        if "r_min" in defaults:
+            self._s_r_min.set(float(defaults["r_min"]))
+        if "r_max" in defaults:
+            self._s_r_max.set(float(defaults["r_max"]))
+        if "initial_rate" in defaults:
+            self._s_r_init.set(float(defaults["initial_rate"]))
+        if "jitter_ratio" in defaults:
+            self._s_jitter.set(float(defaults["jitter_ratio"]))
+        if "per_host_max_pps" in defaults:
+            self._s_per_host.set(float(defaults["per_host_max_pps"] or 0.0))
+        if "backoff_cooldown_s" in defaults:
+            self._s_cooldown.set(float(defaults["backoff_cooldown_s"]))
+        if "randomize_order" in defaults:
+            self._randomize_order_var.set(bool(defaults["randomize_order"]))
+        if "host_prefilter" in defaults:
+            self._host_prefilter_var.set(bool(defaults["host_prefilter"]))
+
     # ── Config builder ────────────────────────────────────────────────────────
 
     def _build_config(self) -> DiscoveryConfig:
-        import os as _os
         checkpoint_path: str | None = None
         if self._checkpoint_var.get():
-            checkpoint_path = str(_os.path.expanduser("~/.redscan_scan.ckpt"))
+            checkpoint_path = str(os.path.expanduser("~/.redscan_scan.ckpt"))
         dns = self._dns_server_var.get().strip() or None
+        try:
+            calib_port = int(self._calib_port_var.get())
+        except (tk.TclError, ValueError) as exc:
+            raise ValueError("Calibration port must be an integer between 1 and 65535.") from exc
+        profile_key = _PROFILE_LABEL_TO_KEY.get(self._profile_var.get(), "auto")
+        per_host = self._s_per_host.value
+        raw_excludes = [t.strip() for t in self._exclude_var.get().split(",") if t.strip()]
         return DiscoveryConfig(
+            scan_profile=profile_key,
             calibration_host=self._calib_host_var.get().strip(),
-            calibration_port=self._calib_port_var.get(),
+            calibration_port=calib_port,
             calibration_ratio=max(1, int(self._s_calib_n.value)),
             connect_timeout_s=self._s_timeout.value,
             ewma_alpha=self._s_alpha.value,
@@ -586,57 +734,96 @@ class SmartScanView(ctk.CTkFrame):
             loss_window_s=self._s_loss_w.value,
             loss_threshold=max(1, int(self._s_loss_thr.value)),
             aimd_beta=self._s_beta.value,
-            probe_type=self._probe_type_var.get(),          # type: ignore[arg-type]
+            probe_type=cast(ProbeType, self._probe_type_var.get()),
             fragmented=self._fragmented_var.get(),
+            adaptive_timeout=self._adaptive_timeout_var.get(),
+            jitter_ratio=self._s_jitter.value,
+            randomize_order=self._randomize_order_var.get(),
+            per_host_max_pps=per_host if per_host > 0 else None,
+            backoff_cooldown_s=self._s_cooldown.value,
             host_prefilter=self._host_prefilter_var.get(),
             adaptive_port_ordering=self._adaptive_ports_var.get(),
             checkpoint_path=checkpoint_path,
             dns_server=dns,
+            exclude_hosts=raw_excludes,
+            grab_banners=self._grab_banners_var.get(),
         )
 
     def _parse_targets(self) -> list[Endpoint]:
         raw = self._target_var.get().strip()
+        if not raw:
+            return []
         ports = self._get_ports()
 
         _MAX_HOSTS = 65_534
-        hosts: list[str] = []
-        for token in raw.split(","):
-            token = token.strip()
-            if not token:
-                continue
-            if "/" in token:
-                import ipaddress
-                try:
-                    # Handles both IPv4 and IPv6 CIDR notation
-                    net = ipaddress.ip_network(token, strict=False)
-                    host_list = list(net.hosts())
-                    if len(host_list) > _MAX_HOSTS:
-                        self._log_msg(
-                            f"[!] CIDR {token} expands to {len(host_list):,} hosts "
-                            f"(limit {_MAX_HOSTS:,}).  Use a /16 or smaller prefix.\n"
-                        )
-                        continue
-                    hosts.extend(str(ip) for ip in host_list)
-                except ValueError:
-                    hosts.append(token)
-            else:
-                hosts.append(token)
+        _MAX_ENDPOINTS = 250_000
+        raw_excludes = [t.strip() for t in self._exclude_var.get().split(",") if t.strip()]
+        hosts = expand_targets([raw], raw_excludes, max_hosts=_MAX_HOSTS)
+
+        if len(hosts) * len(ports) > _MAX_ENDPOINTS:
+            raise ValueError(
+                f"Target expansion ({len(hosts):,} hosts × {len(ports):,} ports = "
+                f"{len(hosts) * len(ports):,} probes) exceeds the {_MAX_ENDPOINTS:,} "
+                f"endpoint safety cap. Narrow the CIDR or use a smaller port preset."
+            )
 
         return [Endpoint(host=h, port=p) for h in hosts for p in ports]
 
     # ── Scan execution ────────────────────────────────────────────────────────
 
+    def _poll_ui_events(self) -> None:
+        batch: list[tuple[ProbeResult, bool]] = []
+        latest_stats: tuple[float, float | None, int, int, int] | None = None
+        done_payload: tuple[list[dict[str, Any]], float, DiscoveryStats | None] | None = None
+        log_lines: list[str] = []
+
+        try:
+            while True:
+                ev = self._ui_queue.get_nowait()
+                etype = ev["type"]
+                if etype == "probe":
+                    batch.append((ev["result"], ev["is_calib"]))
+                elif etype == "stats":
+                    latest_stats = ev["args"]
+                elif etype == "log":
+                    log_lines.append(ev["text"])
+                elif etype == "done":
+                    done_payload = (ev["all_open"], ev["final_rate"], ev["stats"])
+        except queue.Empty:
+            pass
+
+        if self.winfo_exists():
+            if batch:
+                self._update_live_feed_batch(batch)
+            for msg in log_lines:
+                self._log_msg(msg)
+            if latest_stats is not None:
+                self._update_live(*latest_stats)
+            if done_payload is not None:
+                self._scan_done(*done_payload)
+            self.after(60, self._poll_ui_events)
+
     def _start_scan(self) -> None:
         if self._running:
             return
+
+        try:
+            cfg = self._build_config()
+            endpoints = self._parse_targets()
+        except Exception as exc:
+            messagebox.showerror("Invalid Smart Scan Configuration", str(exc))
+            return
+
+        if not endpoints:
+            messagebox.showwarning("Missing Target", "Enter at least one target IP, CIDR, or hostname.")
+            return
+
         # ── Checkpoint resume prompt ──────────────────────────────────────────
         _resume = False
         if self._checkpoint_var.get():
-            import os as _os
-            ckpt_path = _os.path.expanduser("~/.redscan_scan.ckpt")
-            if _os.path.exists(ckpt_path):
-                import tkinter.messagebox as _mb
-                _resume = _mb.askyesno(
+            ckpt_path = os.path.expanduser("~/.redscan_scan.ckpt")
+            if os.path.exists(ckpt_path):
+                _resume = messagebox.askyesno(
                     "Resume Scan",
                     "A previous scan checkpoint was found.\n\n"
                     "Would you like to resume from where it left off?\n\n"
@@ -644,20 +831,24 @@ class SmartScanView(ctk.CTkFrame):
                 )
                 if not _resume:
                     try:
-                        _os.unlink(ckpt_path)
+                        os.unlink(ckpt_path)
                     except OSError:
                         pass
         self._running = True
         self._run_btn.configure(state="disabled")
         self._rate_history.clear()
+        self._draw_rate_chart()
+        self._card_condition.configure(text=cfg.scan_profile.upper())
+        self._card_open.configure(text="0")
+        self._card_total.configure(text="0")
+        self._card_dropped.configure(text="0")
         self._log.delete("1.0", "end")
         self._live_feed.delete("1.0", "end")
         self._feed_count = 0
         self._status_var.set("Smart scan running…")
-        cfg = self._build_config()
-        endpoints = self._parse_targets()
         self._log_msg(
-            f"[*] Probing {len(endpoints)} endpoint(s) via {cfg.probe_type}"
+            f"[*] Strategy={cfg.scan_profile}  Probing {len(endpoints)} endpoint(s) "
+            f"via {cfg.probe_type}  jitter={cfg.jitter_ratio:.0%}"
             f"{' (resume)' if _resume else ''}\n"
         )
         threading.Thread(
@@ -672,20 +863,20 @@ class SmartScanView(ctk.CTkFrame):
         final_rate_box: list[float] = [cfg.initial_rate]
         final_stats_box: list[DiscoveryStats | None] = [None]
 
-        _batch_updates: list[tuple[ProbeResult, bool]] = []
-
-        def _flush_feed() -> None:
-            if not _batch_updates:
-                return
-            batch = _batch_updates[:]
-            _batch_updates.clear()
-            if self.winfo_exists():
-                self._update_live_feed_batch(batch)
-
         def _on_probe(result: ProbeResult, is_calib: bool) -> None:
-            _batch_updates.append((result, is_calib))
-            if len(_batch_updates) == 1:
-                self.after(50, _flush_feed)
+            self._ui_queue.put({"type": "probe", "result": result, "is_calib": is_calib})
+
+        def _on_progress(
+            rate: float,
+            rtt_ms: float | None,
+            open_c: int,
+            total_c: int,
+            timeout_c: int,
+        ) -> None:
+            self._ui_queue.put({
+                "type": "stats",
+                "args": (rate, rtt_ms, open_c, total_c, timeout_c),
+            })
 
         async def _run() -> None:
             if not self._running:
@@ -695,35 +886,59 @@ class SmartScanView(ctk.CTkFrame):
                 per_probe_callback=_on_probe,
                 resume=resume,
                 is_running=lambda: self._running,
+                progress_callback=_on_progress,
             )
             total = output.stats.total_count
             total_dropped = output.stats.timeout_count
             open_count = len(output.open_endpoints)
             for ep in output.open_endpoints:
-                all_open.append({"host": ep.host, "port": ep.port})
-                rtt_result = next(
-                    (r for r in output.all_results if r.endpoint == ep and r.rtt_ms), None
+                probe_res = next(
+                    (r for r in output.all_results if r.endpoint == ep and r.status == "open"),
+                    None,
                 )
+                entry: dict[str, Any] = {"host": ep.host, "port": ep.port}
+                if probe_res is not None:
+                    if probe_res.service_hint:
+                        entry["service"] = probe_res.service_hint
+                    if probe_res.banner:
+                        entry["banner"] = probe_res.banner
+                all_open.append(entry)
                 rtt_str = (
-                    f"{rtt_result.rtt_ms:.1f}ms"
-                    if rtt_result and rtt_result.rtt_ms else "—"
+                    f"{probe_res.rtt_ms:.1f}ms"
+                    if probe_res and probe_res.rtt_ms is not None else "—"
                 )
-                self.after(0, self._log_msg, f"[+] OPEN  {ep.host}:{ep.port}  rtt={rtt_str}\n")
+                svc_str = f"  [{probe_res.service_hint}]" if (probe_res and probe_res.service_hint) else ""
+                banner_str = (
+                    f"  {probe_res.banner.splitlines()[0][:70]}"
+                    if (probe_res and probe_res.banner) else ""
+                )
+                self._ui_queue.put({
+                    "type": "log",
+                    "text": f"[+] OPEN  {ep.host}:{ep.port}  rtt={rtt_str}{svc_str}{banner_str}\n",
+                })
             final_rate_box[0] = output.stats.final_rate
             final_stats_box[0] = output.stats
-            self.after(
-                0, self._update_live,
-                output.stats.final_rate,
-                output.stats.calibration_rtt_filtered_ms,
-                open_count, total, total_dropped,
-            )
-            self.after(0, self._card_open.configure, {"text": str(open_count)})
+            self._ui_queue.put({
+                "type": "stats",
+                "args": (
+                    output.stats.final_rate,
+                    output.stats.calibration_rtt_filtered_ms,
+                    open_count,
+                    total,
+                    total_dropped,
+                ),
+            })
 
         try:
             loop.run_until_complete(_run())
         finally:
             loop.close()
-            self.after(0, self._scan_done, all_open, final_rate_box[0], final_stats_box[0])
+            self._ui_queue.put({
+                "type": "done",
+                "all_open": all_open,
+                "final_rate": final_rate_box[0],
+                "stats": final_stats_box[0],
+            })
 
     def _stop_scan(self) -> None:
         self._running = False
@@ -736,7 +951,20 @@ class SmartScanView(ctk.CTkFrame):
     ) -> None:
         self._running = False
         self._run_btn.configure(state="normal")
-        msg = f"Smart scan complete — {len(all_open)} open endpoint(s) found"
+        cond = stats.network_profile.upper() if stats else "DONE"
+        self._card_condition.configure(text=cond)
+        if stats is not None:
+            if stats.rate_limited_hosts:
+                self._log_msg(
+                    f"[!] Firewall rate-limiting detected on: {', '.join(stats.rate_limited_hosts)}\n"
+                )
+            if stats.recommended_nmap_flags:
+                self._log_msg(
+                    f"[*] Network condition: {stats.network_profile}  "
+                    f"Suggested Nmap: -{stats.recommended_nmap_timing} "
+                    f"{' '.join(stats.recommended_nmap_flags)}\n"
+                )
+        msg = f"Smart scan complete — {len(all_open)} open endpoint(s) found ({cond})"
         self._status_var.set(msg)
         self._log_msg(f"[*] {msg}\n")
         # Always show the breakpoint dialog (even with zero results)
@@ -772,7 +1000,8 @@ class SmartScanView(ctk.CTkFrame):
         open_c: int, total: int, dropped: int = 0,
     ) -> None:
         self._card_rate.configure(text=f"{rate:.0f}/s")
-        self._card_rtt.configure(text=f"{rtt:.1f}ms" if rtt else "—")
+        self._card_rtt.configure(text=f"{rtt:.1f}ms" if rtt is not None else "—")
+        self._card_open.configure(text=str(open_c))
         self._card_total.configure(text=str(total))
         self._card_dropped.configure(text=str(dropped))
         self._rate_history.append(rate)
@@ -814,16 +1043,24 @@ class SmartScanView(ctk.CTkFrame):
         popup.title("🔍 Smart Scan Complete — Results & Next Steps")
         popup.geometry("920x680")
         popup.resizable(True, True)
-        def _apply():
-                try: popup.transient(self.winfo_toplevel())
-                except: pass
-                popup.grab_set()
+        def _apply() -> None:
+            try:
+                if popup.winfo_exists():
+                    popup.transient(self.winfo_toplevel())
+                    popup.grab_set()
+            except tk.TclError:
+                pass
         popup.after(100, _apply)
 
         unique_hosts = sorted({r["host"] for r in all_open})
         unique_ports = sorted({int(r["port"]) for r in all_open})
         rtt = stats.calibration_rtt_filtered_ms if stats else None
-        t_level, t_desc = _recommend_timing(rtt)
+        t_level, t_desc = _recommend_timing(rtt, stats)
+        net_profile = stats.network_profile if stats else "unknown"
+        jitter_ms = stats.jitter_ms if stats else None
+        eff_rto = stats.effective_timeout_s if stats else None
+        rate_limited = list(stats.rate_limited_hosts) if stats else []
+        adaptive_flags = list(stats.recommended_nmap_flags) if stats else []
 
         # ── Left: scan summary ────────────────────────────────────────────────
         left = ctk.CTkFrame(popup, fg_color=BG_SECONDARY, corner_radius=CARD_CORNER)
@@ -841,14 +1078,19 @@ class SmartScanView(ctk.CTkFrame):
         _stat("Open endpoints:", str(len(all_open)))
         _stat("Unique hosts:", str(len(unique_hosts)))
         _stat("Unique ports:", ", ".join(map(str, unique_ports[:12])) + ("…" if len(unique_ports) > 12 else "") or "—")
+        _stat("Network condition:", net_profile.upper())
         _stat("Final scan rate:", f"{final_rate:.0f} probes/s")
-        _stat("Filtered RTT:", f"{rtt:.1f} ms" if rtt else "—")
+        _stat("Filtered RTT:", f"{rtt:.1f} ms" if rtt is not None else "—")
+        _stat("Jitter (RTTVAR):", f"{jitter_ms:.1f} ms" if jitter_ms is not None else "—")
+        _stat("Adaptive timeout:", f"{eff_rto:.2f} s" if eff_rto is not None else "—")
+        if rate_limited:
+            _stat("Rate-limited hosts:", ", ".join(rate_limited[:4]) + ("…" if len(rate_limited) > 4 else ""))
 
         ctk.CTkFrame(left, height=1, fg_color="#2a4a6a").pack(fill="x", padx=PAD, pady=PAD_S)
 
-        ctk.CTkLabel(left, text="Recommended Nmap Timing:", font=FONT_SMALL, anchor="w").pack(
+        ctk.CTkLabel(left, text="Network-Aware Nmap Recommendation:", font=FONT_SMALL, anchor="w").pack(
             fill="x", padx=PAD)
-        ctk.CTkLabel(left, text=f"  -{t_level}", font=FONT_H2, text_color=ACCENT, anchor="w").pack(
+        ctk.CTkLabel(left, text=f"  -{t_level}  {' '.join(adaptive_flags)}", font=FONT_H2, text_color=ACCENT, anchor="w").pack(
             fill="x", padx=PAD)
         ctk.CTkLabel(left, text=f"  {t_desc}", font=("Segoe UI", 9), text_color=TEXT_MUTED, anchor="w").pack(
             fill="x", padx=PAD, pady=(0, PAD_S))
@@ -891,22 +1133,37 @@ class SmartScanView(ctk.CTkFrame):
         ).pack(fill="x", padx=PAD, pady=(0, PAD_S))
 
         # ── Helper: build nmap command from preset + discovered data ──────────
-        def _run_preset(preset: object) -> None:  # preset: ScanPreset
+        def _run_preset(preset: ScanPreset) -> None:
             parts: list[str] = ["nmap", f"-{t_level}"]
             if unique_ports:
                 parts.append(f"-p{','.join(map(str, unique_ports))}")
-            # Add preset flags, stripping -T? so we don't duplicate the timing
-            for flag in preset.flags:  # type: ignore[union-attr]
+            # Add preset flags, stripping -T? so we don't duplicate timing
+            preset_flag_set = set()
+            for flag in preset.flags:
                 if not (flag.startswith("-T") and len(flag) == 3 and flag[2].isdigit()):
                     parts.append(flag)
-            if preset.scripts:  # type: ignore[union-attr]
-                parts.append(f"--script={','.join(preset.scripts)}")  # type: ignore[union-attr]
-            if preset.script_args:  # type: ignore[union-attr]
-                parts.extend(["--script-args", ",".join(preset.script_args)])  # type: ignore[union-attr]
+                    preset_flag_set.add(flag.split("=")[0])
+            # Append observed network-aware timing/rate parameters when not set by preset
+            skip_next = False
+            for tok in adaptive_flags:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok.startswith("--") and tok in preset_flag_set:
+                    # Skip option token (and its value if paired)
+                    skip_next = tok in {"--min-rtt-timeout", "--max-rtt-timeout", "--initial-rtt-timeout", "--max-rate", "--scan-delay"}
+                    continue
+                parts.append(tok)
+            if preset.scripts:
+                parts.append(f"--script={','.join(preset.scripts)}")
+            if preset.script_args:
+                parts.extend(["--script-args", ",".join(preset.script_args)])
             # Targets: discovered live hosts; fall back to config target
-            targets = unique_hosts if unique_hosts else [self._target_var.get().strip()]
-            parts.extend(targets)
-            cmd = " ".join(parts)
+            raw_targets = unique_hosts if unique_hosts else [
+                t.strip() for t in self._target_var.get().split(",") if t.strip()
+            ]
+            parts.extend(raw_targets)
+            cmd = " ".join(shlex.quote(p) for p in parts)
             if self._on_run_nmap:
                 self._on_run_nmap(cmd)
             popup.destroy()
@@ -1013,25 +1270,72 @@ class SmartScanView(ctk.CTkFrame):
                 return
             try:
                 with open(path, "w", newline="") as f:
-                    writer = csv.DictWriter(f, fieldnames=["host", "port"])
+                    writer = csv.DictWriter(f, fieldnames=["host", "port", "service", "banner"], extrasaction="ignore")
                     writer.writeheader()
                     writer.writerows(all_open)
             except OSError as exc:
                 import tkinter.messagebox as _mb
                 _mb.showerror("Export Failed", str(exc))
 
+        def _export_report() -> None:
+            import tkinter.filedialog as _fd
+            from pathlib import Path as _Path
+            path = _fd.asksaveasfilename(
+                title="Export Smart Scan Engagement Report",
+                defaultextension=".html",
+                filetypes=[("HTML report", "*.html"), ("Markdown report", "*.md"), ("All files", "*.*")],
+            )
+            if not path:
+                return
+            hosts_map: dict[str, list[dict[str, Any]]] = {}
+            for item in all_open:
+                hosts_map.setdefault(str(item["host"]), []).append({
+                    "port": item["port"],
+                    "proto": "tcp",
+                    "state": "open",
+                    "service": item.get("service", "unknown"),
+                    "banner": item.get("banner", ""),
+                })
+            hosts_payload = [
+                {"host": h, "status": "up", "os_guess": "Unknown", "ports": plist}
+                for h, plist in hosts_map.items()
+            ]
+            stats_dict = stats.model_dump() if stats else None
+            try:
+                if path.lower().endswith(".md"):
+                    content = generate_markdown_report(
+                        target=self._target_var.get().strip(),
+                        hosts=hosts_payload,
+                        smart_stats=stats_dict,
+                    )
+                else:
+                    content = generate_html_report(
+                        target=self._target_var.get().strip(),
+                        hosts=hosts_payload,
+                        smart_stats=stats_dict,
+                    )
+                _Path(path).write_text(content, encoding="utf-8")
+            except OSError as exc:
+                import tkinter.messagebox as _mb
+                _mb.showerror("Export Failed", str(exc))
+
         ctk.CTkButton(
-            btn_row, text="💾  Export JSON",
+            btn_row, text="💾 JSON",
             fg_color="#1a3a2a", hover_color="#2a5a3a",
             corner_radius=BTN_CORNER, command=_export_json,
         ).pack(side="left", fill="x", expand=True, padx=(0, PAD_S))
         ctk.CTkButton(
-            btn_row, text="📄  Export CSV",
+            btn_row, text="📄 CSV",
             fg_color="#1a3a2a", hover_color="#2a5a3a",
             corner_radius=BTN_CORNER, command=_export_csv,
         ).pack(side="left", fill="x", expand=True, padx=(0, PAD_S))
         ctk.CTkButton(
-            btn_row, text="📊  Dashboard Only",
+            btn_row, text="📑 Report",
+            fg_color="#1a3a5a", hover_color="#2a5a7a",
+            corner_radius=BTN_CORNER, command=_export_report,
+        ).pack(side="left", fill="x", expand=True, padx=(0, PAD_S))
+        ctk.CTkButton(
+            btn_row, text="📊 Dashboard",
             fg_color="#1a3a5a", hover_color="#2a4a6a",
             corner_radius=BTN_CORNER,
             command=lambda: (

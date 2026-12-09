@@ -97,6 +97,9 @@ def main():
                 try:
                     start_p = int(input("Start Port: ").strip())
                     end_p   = int(input("End Port  : ").strip())
+                    if start_p < 1 or end_p > 65535 or start_p > end_p:
+                        print("[!] Invalid port bounds (must satisfy 1 <= start <= end <= 65535). Using 1-65535.")
+                        start_p, end_p = 1, 65535
                 except ValueError:
                     print("[!] Invalid range. Using 1-65535.")
                     start_p, end_p = 1, 65535
@@ -108,7 +111,7 @@ def main():
 
             # Results
             print(f"\n{'='*60}")
-            print(f"  PROBE COMPLETE")
+            print("  PROBE COMPLETE")
             print(f"{'='*60}")
             if open_ports:
                 port_str = ','.join(str(p) for p in open_ports)
@@ -129,9 +132,10 @@ def main():
             handoff = input("\nSelect > ").strip()
 
             if handoff == '2':
-                # Register a synthetic event in session
+                session_manager.record_discovered_ports(current_target, open_ports)
                 session_manager.add_history_log(
-                    f"[PORT PROBER] Found {len(open_ports)} open ports: {port_str}"
+                    f"[PORT PROBER] Found {len(open_ports)} open ports: {port_str}",
+                    target=current_target,
                 )
                 input("\nPorts saved. Press Enter to return...")
                 continue
@@ -348,5 +352,6 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         print("\nExiting RedScan. Goodbye!")
-        session_manager.clear_temp_files("temp_scan_results.xml")
+        temp_xml = os.path.join(tempfile.gettempdir(), "redscan_temp_scan_results.xml")
+        session_manager.clear_temp_files(temp_xml)
         sys.exit(0)

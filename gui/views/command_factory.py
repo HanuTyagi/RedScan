@@ -20,26 +20,29 @@ saved as a named preset.
 from __future__ import annotations
 
 import ipaddress
-import json
 import os
+import shlex
 import subprocess
 import threading
 import tkinter as tk
 import tkinter.filedialog as filedialog
-from pathlib import Path
+import tkinter.messagebox as messagebox
 from typing import Callable
 
 import customtkinter as ctk
 
 from gui.styles import (
-    ACCENT, ACCENT_HOVER, BG_CARD, BG_PRIMARY, BG_SECONDARY, BTN_CORNER,
-    CARD_CORNER, FONT_BODY, FONT_H1, FONT_H2, FONT_MONO, FONT_SMALL, PAD,
+    ACCENT, ACCENT_HOVER, BG_SECONDARY, BTN_CORNER,
+    CARD_CORNER, FONT_BODY, FONT_H1, FONT_MONO, FONT_SMALL, PAD,
     PAD_S, TEXT_MUTED, TEXT_PRIMARY,
 )
-from redscan.conflict_manager import ConflictManager, DEFAULT_RULES
+from redscan.conflict_manager import (
+    ConflictManager, DEFAULT_RULES, _VALUE_TAKING_FLAGS, _remove_flags,
+)
 from redscan.preset_library import (
     CATEGORY_ICONS, CATEGORY_ORDER, ScanPreset, get_by_category,
 )
+from redscan.utils import is_privileged_user
 
 # Shared, stateless conflict manager instance
 _factory_conflict_manager = ConflictManager()
@@ -184,7 +187,8 @@ _HARD_CONFLICTS: dict[str, set[str]] = {
     # (handled by ConflictManager.needs_ports_input(), not by palette hiding)
     # Fragmentation incompatible with -sT
     "evasion:f":    {"scan_type:sT"},
-    "scan_type:sT": {"evasion:f"},
+    "evasion:ff":   {"scan_type:sT"},
+    "scan_type:sT": {"evasion:f", "evasion:ff"},
     # -A subsumes -sV, -sC, -O → hide them from detection palette
     "detection:A":  {"detection:sV", "detection:sC", "detection:O"},
     # -sO (IP protocol scan) is incompatible with port-scope selectors
@@ -206,6 +210,7 @@ def _check_hard_conflict(placed: list["_FlagPieceData"]) -> set[str]:
     _TOKEN_TO_KEY: dict[str, str] = {
         "-sn": "scan_type:sn",
         "-f":  "evasion:f",
+        "-ff": "evasion:ff",
         "-sT": "scan_type:sT",
         "-A":  "detection:A",
         "-sO": "scan_type:sO",
@@ -751,7 +756,7 @@ class CommandFactoryView(ctk.CTkFrame):
                 x, y, x + w, y + self._PIECE_H,
                 fill=fill, outline=outline, width=2,
             )
-            self._canvas.create_text(
+            t = self._canvas.create_text(
                 x + 10, y + self._PIECE_H // 2,
                 text=fd.label,
                 fill=txt_c,
@@ -766,9 +771,13 @@ class CommandFactoryView(ctk.CTkFrame):
             )
             # Close "✕" removes the piece on click (not a drag)
             self._canvas.tag_bind(c, "<Button-1>", lambda _e, f=fd: self._remove_piece(f))
-            # Piece body starts a drag on press
+            # Both piece rectangle and label text start a drag on press
             self._canvas.tag_bind(
                 r, "<ButtonPress-1>",
+                lambda _e, i=idx: self._on_drag_start(_e, i),
+            )
+            self._canvas.tag_bind(
+                t, "<ButtonPress-1>",
                 lambda _e, i=idx: self._on_drag_start(_e, i),
             )
             # Record bounding box for hit testing during drag
@@ -788,6 +797,8 @@ class CommandFactoryView(ctk.CTkFrame):
     def _animate_piece(self, rect_id: int, steps_left: int,
                         rest_fill: str, rest_outline: str) -> None:
         """Gradually fade a newly-placed canvas piece to its resting colour."""
+        if not self.winfo_exists():
+            return
         if steps_left <= 0:
             try:
                 self._canvas.itemconfig(rect_id, fill=rest_fill, outline=rest_outline)
@@ -823,6 +834,14 @@ class CommandFactoryView(ctk.CTkFrame):
     # ── Preview + port gating ─────────────────────────────────────────────────
 
     def _update_preview(self) -> None:
+        if not self._placed:
+            target = self._target_var.get().strip() or "<target>"
+            self._cmd_var.set("nmap  <no flags placed>")
+            self._update_cidr_label(target)
+            self._refresh_port_gate(["nmap"])
+            self._conflict_bar.pack_forget()
+            return
+
         parts = ["nmap"]
         for fd in self._placed:
             parts.extend(fd.tokens)
@@ -834,7 +853,7 @@ class CommandFactoryView(ctk.CTkFrame):
 
         target = self._target_var.get().strip() or "<target>"
         parts.append(target)
-        self._cmd_var.set(" ".join(parts))
+        self._cmd_var.set(" ".join(shlex.quote(p) for p in parts))
         self._update_cidr_label(target)
         self._refresh_port_gate(parts)
         self._refresh_conflict_bar(parts, target)
@@ -867,15 +886,7 @@ class CommandFactoryView(ctk.CTkFrame):
             self._conflict_bar.pack_forget()
             return
 
-        try:
-            is_root = os.geteuid() == 0
-        except AttributeError:
-            # Windows: check for admin privileges
-            try:
-                import ctypes
-                is_root = ctypes.windll.shell32.IsUserAnAdmin() != 0
-            except Exception:
-                is_root = False
+        is_root = is_privileged_user()
 
         _, messages = ConflictManager(disabled_rules=self._disabled_rules).apply(
             cmd, target, "", is_root
@@ -918,35 +929,80 @@ class CommandFactoryView(ctk.CTkFrame):
         return self._cmd_var.get()
 
     def load_preset(self, preset: ScanPreset) -> None:
-        """Load a preset's flags + scripts into the canvas, highlighting new pieces."""
+        """Load a preset's flags, ports, and scripts into the canvas."""
         before_tokens = {fd.first_token for fd in self._placed}
         self._clear_canvas()
+        self._ports_var.set("")
         preset_flags = list(preset.flags)
         preset_scripts = list(preset.scripts)
 
+        matched_flag_indices: set[int] = set()
+        matched_scripts: set[str] = set()
+
         for fd in self._flags_data:
             n = len(fd.tokens)
-            # Match flags
-            matched_flag = any(
-                preset_flags[i: i + n] == fd.tokens
-                for i in range(len(preset_flags) - n + 1)
-            )
-            # Match NSE script pieces
+            matched_flag = False
+            for i in range(len(preset_flags) - n + 1):
+                if preset_flags[i : i + n] == fd.tokens:
+                    matched_flag = True
+                    matched_flag_indices.update(range(i, i + n))
+                    break
             matched_script = False
             if fd.is_nse and preset_scripts:
                 script_val = fd.tokens[1] if len(fd.tokens) > 1 else ""
-                # Check if any script in the preset matches this piece's script list
                 piece_scripts = {s.strip() for s in script_val.split(",")}
-                matched_script = bool(piece_scripts & set(preset_scripts))
+                overlap = piece_scripts & set(preset_scripts)
+                if overlap:
+                    matched_script = True
+                    matched_scripts.update(overlap)
             if matched_flag or matched_script:
                 self._placed.append(fd)
-        # Record which tokens are new (for diff highlighting)
+
+        # Preserve any flags not directly matched by a static palette tile
+        # (e.g. -p 139,445, --mtu 24, -PS80,443, --version-all).
+        i = 0
+        while i < len(preset_flags):
+            if i in matched_flag_indices:
+                i += 1
+                continue
+            tok = preset_flags[i]
+            if tok == "-p" and i + 1 < len(preset_flags) and not preset_flags[i + 1].startswith("-"):
+                self._ports_var.set(preset_flags[i + 1])
+                i += 2
+                continue
+            if tok.startswith("-p") and len(tok) > 2 and tok != "-p-" and tok[2].isdigit():
+                self._ports_var.set(tok[2:])
+                i += 1
+                continue
+            if tok in _VALUE_TAKING_FLAGS and i + 1 < len(preset_flags) and not preset_flags[i + 1].startswith("-"):
+                tokens = [tok, preset_flags[i + 1]]
+                label = f"{tok} {preset_flags[i + 1]}"
+                i += 2
+            else:
+                tokens = [tok]
+                label = tok
+                i += 1
+            self._placed.append(_FlagPieceData(tokens, label, "custom", "Preset flag"))
+
+        # Preserve scripts not covered by static palette bundles.
+        unmatched_scripts = [s for s in preset_scripts if s not in matched_scripts]
+        if unmatched_scripts:
+            val = ",".join(unmatched_scripts)
+            self._placed.append(
+                _FlagPieceData(["--script", val], f"📜 {val}", "nse_scripts", "Preset NSE script(s)")
+            )
+
+        if preset.script_args:
+            args_val = ",".join(preset.script_args)
+            self._placed.append(
+                _FlagPieceData(["--script-args", args_val], "⚙ args", "operators", f"Script args: {args_val}")
+            )
+
         after_tokens = {fd.first_token for fd in self._placed}
         self._diff_added = after_tokens - before_tokens
         self._redraw_canvas()
         self._refresh_palette()
         self._update_preview()
-        # Clear diff highlights after 2 s so the canvas returns to normal
         self.after(2000, self._clear_diff)
 
     # ── Actions ──────────────────────────────────────────────────────────────
@@ -959,8 +1015,13 @@ class CommandFactoryView(ctk.CTkFrame):
         self._update_preview()
 
     def _run_command(self) -> None:
+        if not self._placed:
+            messagebox.showwarning("No Flags Placed", "Place at least one flag piece on the canvas first.")
+            return
+        if not self._target_var.get().strip():
+            messagebox.showwarning("Missing Target", "Enter a target IP, hostname, or CIDR range.")
+            return
         cmd = self.get_command()
-        # Record in history (dedup, most-recent-first, capped at 10)
         if cmd and "<no flags" not in cmd:
             if cmd in self._history:
                 self._history.remove(cmd)
@@ -1338,7 +1399,18 @@ class CommandFactoryView(ctk.CTkFrame):
         result_box.pack(fill="both", expand=True, padx=PAD, pady=PAD_S)
         ctk.CTkButton(popup, text="Close", command=popup.destroy).pack(pady=(0, PAD))
 
-        cmd = self.get_command().split()
+        if not self._placed:
+            status_var.set("⚠  No flags placed.")
+            result_box.configure(state="normal")
+            result_box.insert("end", "Place at least one flag piece on the canvas before validating.")
+            result_box.configure(state="disabled")
+            return
+
+        raw_cmd = self.get_command()
+        try:
+            cmd = shlex.split(raw_cmd)
+        except ValueError:
+            cmd = raw_cmd.split()
 
         def _run() -> None:
             lines: list[str] = []
@@ -1366,10 +1438,7 @@ class CommandFactoryView(ctk.CTkFrame):
             # --- ConflictManager check ---
             target = self._target_var.get().strip() or "127.0.0.1"
             ports_str = self._ports_var.get().strip()
-            try:
-                is_root = os.geteuid() == 0
-            except AttributeError:
-                is_root = True
+            is_root = is_privileged_user()
             _, messages = ConflictManager(
                 disabled_rules=self._disabled_rules,
             ).apply(cmd, target, ports_str, is_root)
@@ -1381,7 +1450,14 @@ class CommandFactoryView(ctk.CTkFrame):
 
             # --- list-targets dry-run ---
             try:
-                user_flags = [t for t in cmd if t.startswith("-")]
+                # Preserve flags AND their arguments while stripping binary, target,
+                # and file output flags so the dry-run never touches disk.
+                user_flags = cmd[1:] if cmd and cmd[0] == "nmap" else list(cmd)
+                if user_flags and not user_flags[-1].startswith("-"):
+                    # Keep last token if it's the value of the preceding flag.
+                    if not (len(user_flags) >= 2 and user_flags[-2] in _VALUE_TAKING_FLAGS):
+                        user_flags = user_flags[:-1]
+                user_flags = _remove_flags(user_flags, "-oN", "-oX", "-oG", "-oA")
                 dry_cmd = ["nmap", "-sL", "-n"] + user_flags + ["192.0.2.0/30"]
                 dry_res = subprocess.run(
                     dry_cmd, capture_output=True, text=True, timeout=12,
@@ -1413,6 +1489,8 @@ class CommandFactoryView(ctk.CTkFrame):
 
     def _clear_diff(self) -> None:
         """Remove diff highlighting and redraw the canvas normally."""
+        if not self.winfo_exists():
+            return
         if self._diff_added:
             self._diff_added = set()
             self._redraw_canvas()

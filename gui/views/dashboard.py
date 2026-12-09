@@ -20,10 +20,10 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
-import time
 import tkinter as tk
 import uuid
 from datetime import datetime
@@ -34,11 +34,14 @@ import customtkinter as ctk
 
 from gui.styles import (
     ACCENT, ACCENT_HOVER, BG_CARD, BG_SECONDARY, BTN_CORNER, CARD_CORNER,
-    FONT_BODY, FONT_H1, FONT_H2, FONT_MONO_SM, FONT_SMALL, PAD, PAD_S,
-    TEXT_DANGER, TEXT_MUTED, TEXT_PRIMARY, TEXT_SUCCESS,
+    FONT_H1, FONT_H2, FONT_MONO_SM, FONT_SMALL, PAD, PAD_S,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SUCCESS,
 )
-from redscan.preset_library import PRESET_CATALOGUE, get_by_key
 from redscan.conflict_manager import ConflictManager, _INFO as _ConflictInfo
+from redscan.preset_io import _community_store
+from redscan.preset_library import PRESET_CATALOGUE, ScanPreset, get_by_key
+from redscan.reporting import generate_html_report, generate_markdown_report
+from redscan.utils import atomic_write_text, is_privileged_user
 
 _OPEN_PORT_RE = re.compile(r"(?P<port>\d+)/(?P<proto>tcp|udp)\s+open\s+(?P<service>\S+)(?:\s+(?P<version>.*))?")
 _HOST_RE = re.compile(r"Nmap scan report for (.+)")
@@ -72,7 +75,7 @@ class HostRecord:
 
     def __init__(self, host: str) -> None:
         self.host = host
-        self.ports: list[dict[str, str]] = []
+        self.ports: list[dict[str, Any]] = []
         self.os_guess: str = "Unknown"
         self.status: str = "up"
         self.hostnames: list[str] = []
@@ -106,15 +109,7 @@ class HostRecord:
 
 
 def _is_root_runtime() -> bool:
-    try:
-        return os.geteuid() == 0
-    except AttributeError:
-        # Windows: best-effort fallback
-        try:
-            import ctypes
-            return ctypes.windll.shell32.IsUserAnAdmin() != 0  # type: ignore[attr-defined]
-        except Exception:
-            return False
+    return is_privileged_user()
 
 
 def _normalize_host_label(raw: str) -> str:
@@ -135,6 +130,8 @@ def _normalize_host_label(raw: str) -> str:
 class DashboardView(ctk.CTkFrame):
     """Main scan dashboard with real-time output and host/port table."""
 
+    _LOG_MAX_LINES = 2000
+
     def __init__(
         self,
         master: ctk.CTk | ctk.CTkFrame,
@@ -145,12 +142,18 @@ class DashboardView(ctk.CTkFrame):
         self._hosts: dict[str, HostRecord] = {}
         self._current_host: str | None = None
         self._scan_process: subprocess.Popen[str] | None = None
+        self._process_lock = threading.Lock()
         self._event_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._running = False
+        self._stopped_by_user = False
+        self._scan_token = 0
         self._command_used = ""
         self._scan_id = ""
+        self._log_lines = 0
         # Temporary XML output file for post-scan enrichment (set per scan).
         self._xml_tempfile: str | None = None
+        # Optional full ScanPreset override (preserves custom script_args / imported presets).
+        self._custom_preset_obj: ScanPreset | None = None
         # User-defined presets loaded from ~/.redscan_presets.json.
         # Maps display-name to nmap command string.
         self._user_presets: dict[str, str] = {}
@@ -181,7 +184,8 @@ class DashboardView(ctk.CTkFrame):
 
         preset_keys = ["(none)"] + [p.key for p in PRESET_CATALOGUE]
         self._preset_var = tk.StringVar(value="(none)")
-        self._preset_var.trace_add("write", lambda *_: self._refresh_ports_gate())
+        self._setting_preset = False
+        self._preset_var.trace_add("write", lambda *_: self._on_preset_var_changed())
         ctk.CTkLabel(ctrl, text="Preset:", font=FONT_SMALL).pack(side="left")
         self._preset_combo = ctk.CTkComboBox(
             ctrl,
@@ -233,17 +237,31 @@ class DashboardView(ctk.CTkFrame):
         ).pack(side="left", padx=(0, PAD))
 
         ctk.CTkButton(
+            ctrl, text="📑  Report",
+            fg_color="#1a3a5a", hover_color="#2a5a7a",
+            corner_radius=BTN_CORNER, width=90,
+            command=self._export_report,
+        ).pack(side="right", padx=(0, PAD))
+
+        ctk.CTkButton(
             ctrl, text="💾  Save Session",
             fg_color="#1a3a1a", hover_color="#2a5a2a",
             corner_radius=BTN_CORNER,
             command=self._save_session,
-        ).pack(side="right", padx=(0, PAD))
+        ).pack(side="right", padx=(0, PAD_S))
 
         ctk.CTkButton(
             ctrl, text="📂  Load Session",
             fg_color="#1a2a3a", hover_color="#2a4a5a",
             corner_radius=BTN_CORNER,
             command=self._load_session,
+        ).pack(side="right", padx=(0, PAD_S))
+
+        ctk.CTkButton(
+            ctrl, text="📥  Import XML",
+            fg_color="#1a2a3a", hover_color="#2a4a5a",
+            corner_radius=BTN_CORNER, width=105,
+            command=self._import_xml,
         ).pack(side="right", padx=(0, PAD_S))
 
         # ── Row 1: hosts table + port details ────────────────────────────────
@@ -387,6 +405,34 @@ class DashboardView(ctk.CTkFrame):
 
     # ── Scan execution ────────────────────────────────────────────────────────
 
+    def _on_preset_var_changed(self) -> None:
+        if not self._setting_preset:
+            self._custom_preset_obj = None
+        self._refresh_ports_gate()
+
+    def _resolve_active_preset(self, preset_key: str) -> ScanPreset | None:
+        if preset_key == "(none)":
+            return None
+        if self._custom_preset_obj is not None and self._custom_preset_obj.key == preset_key:
+            return self._custom_preset_obj
+        preset = get_by_key(preset_key)
+        if preset is not None:
+            return preset
+        return next((p for p in _community_store.all() if p.key == preset_key), None)
+
+    @staticmethod
+    def _inject_ox_flag(parts: list[str], xml_path: str | None) -> list[str]:
+        if not xml_path or "-oX" in parts:
+            return list(parts)
+        updated = list(parts)
+        # Insert -oX before trailing target argument when one exists after 'nmap'.
+        if len(updated) >= 2 and not updated[-1].startswith("-"):
+            updated.insert(-1, "-oX")
+            updated.insert(-1, xml_path)
+        else:
+            updated.extend(["-oX", xml_path])
+        return updated
+
     def _build_command(self) -> list[str]:
         target = self._target_var.get().strip()
         preset_key = self._preset_var.get()
@@ -400,23 +446,17 @@ class DashboardView(ctk.CTkFrame):
                 parts = shlex.split(self._user_presets[preset_key])
             except ValueError:
                 parts = self._user_presets[preset_key].split()
-            # Replace last non-flag argument (the stored target) with current one.
-            if parts and not parts[-1].startswith("-"):
-                parts = parts[:-1] + [target]
+            if len(parts) > 1 and not parts[-1].startswith("-"):
+                parts = parts[:-1] + ([target] if target else [])
             elif target:
                 parts.append(target)
-            # Inject XML output alongside the user command.
             self._xml_tempfile = self._new_xml_tempfile()
-            if self._xml_tempfile:
-                parts = list(parts)
-                # Insert -oX before the target (last element).
-                parts.insert(-1, "-oX")
-                parts.insert(-1, self._xml_tempfile)
+            parts = self._inject_ox_flag(parts, self._xml_tempfile)
             self._command_used = " ".join(parts)
             return parts
 
-        # ── Normal preset / fallback ──────────────────────────────────────────
-        preset = get_by_key(preset_key) if preset_key != "(none)" else None
+        # ── Normal / imported preset / fallback ───────────────────────────────
+        preset = self._resolve_active_preset(preset_key)
 
         cmd: list[str] = ["nmap"]
         timing_val = self._timing_var.get()
@@ -427,41 +467,30 @@ class DashboardView(ctk.CTkFrame):
             if preset.script_args:
                 cmd.extend(["--script-args", ",".join(preset.script_args)])
             # Overwrite preset timing if user selected something else, or if preset lacks timing
-            cmd = [f for f in cmd if not f.startswith("-T")]
+            cmd = [f for f in cmd if not (f.startswith("-T") and len(f) == 3 and f[2].isdigit())]
             cmd.append(timing_val)
         else:
             cmd.extend(["-sT", "-sV", timing_val])
 
-        # Conflict rule: -sn (host-discovery-only) has no port-scan phase.
-        # Silently drop the port specification; _log_preflight_warnings() will
-        # tell the user what happened.
         if ports_str and ConflictManager.needs_ports_input(cmd):
             cmd.extend(["-p", ports_str])
 
-        # Write XML to a temp file in addition to the default text output.
-        # Both formats can coexist: nmap streams text to stdout while writing
-        # XML to the file.  We parse the XML post-scan for richer version/OS data.
         self._xml_tempfile = self._new_xml_tempfile()
         if self._xml_tempfile:
             cmd.extend(["-oX", self._xml_tempfile])
 
-        # Use default nmap text output (not greppable -oG).
-        # The three regexes (_HOST_RE, _OPEN_PORT_RE, _OS_RE) expect the normal
-        # human-readable format ("Nmap scan report for …", "22/tcp  open  ssh …",
-        # "OS details: …").  Using -oG would produce a completely different format
-        # and those regexes would never match, leaving the dashboard empty.
         cmd.append(target)
         return cmd
 
     def _refresh_ports_gate(self) -> None:
         """Disable Ports input when active scan flags already define port scope."""
         preset_key = self._preset_var.get()
-        preset = get_by_key(preset_key) if preset_key != "(none)" else None
+        preset = self._resolve_active_preset(preset_key)
         cmd: list[str] = ["nmap"]
         timing_val = self._timing_var.get()
         if preset:
             cmd.extend(preset.flags)
-            cmd = [f for f in cmd if not f.startswith("-T")]
+            cmd = [f for f in cmd if not (f.startswith("-T") and len(f) == 3 and f[2].isdigit())]
             cmd.append(timing_val)
         else:
             cmd.extend(["-sT", "-sV", timing_val])
@@ -480,6 +509,8 @@ class DashboardView(ctk.CTkFrame):
             reason = "disabled — top-100 ports"
         elif "--top-ports" in flags:
             reason = "disabled — --top-ports set"
+        elif "-p" in flags or any(f.startswith("-p") and len(f) > 2 for f in flags):
+            reason = "disabled — preset defines ports"
         else:
             reason = "disabled"
 
@@ -496,36 +527,98 @@ class DashboardView(ctk.CTkFrame):
         except OSError:
             return None
 
+    @staticmethod
+    def _cleanup_xml_tempfile(path: str | None) -> None:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
     def _log_preflight_warnings(self, cmd: list[str]) -> tuple[list[str], list[_ConflictInfo]]:
-        """Run the dynamic conflict manager against *cmd*.
-
-        Auto-fix rules mutate the command (e.g. remove -sV when -sn is set);
-        warn-only rules emit advisory messages to the log;
-        error rules emit a message but do NOT mutate — the caller must gate
-        the scan start on the returned message list.
-
-        Returns
-        -------
-        (clean_cmd, messages)
-            ``clean_cmd`` – the possibly-modified command list.
-            ``messages``  – all (severity, text) pairs from triggered rules.
-        """
+        """Run the dynamic conflict manager against *cmd*."""
         target = self._target_var.get().strip()
         ports_str = self._ports_var.get().strip()
-
-        try:
-            is_root = os.geteuid() == 0
-        except AttributeError:
-            is_root = True  # Windows
-
-        clean_cmd, messages = _conflict_manager.apply(cmd, target, ports_str, is_root)
-        for severity, text in messages:
+        clean_cmd, messages = _conflict_manager.apply(
+            cmd, target, ports_str, is_privileged_user()
+        )
+        for _, text in messages:
             self._log(text + "\n")
 
         return clean_cmd, messages
 
+    def _confirm_existing_session(self, *, clear_port_table: bool = True) -> bool | None:
+        """Ask the user whether to start fresh (True), append (False), or cancel (None)."""
+        if not self._hosts:
+            return True
+
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Existing Session")
+        dialog.geometry("450x200")
+
+        def _apply() -> None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.transient(self.winfo_toplevel())
+                    dialog.grab_set()
+            except tk.TclError:
+                pass
+
+        dialog.after(100, _apply)
+
+        result: list[bool | None] = [None]
+
+        def on_yes() -> None:
+            result[0] = True
+            dialog.destroy()
+
+        def on_no() -> None:
+            result[0] = False
+            dialog.destroy()
+
+        def on_cancel() -> None:
+            dialog.destroy()
+
+        msg = (
+            "You have an existing session. Do you want to start a NEW session (wiping old results)?\n\n"
+            "Click 'Yes' to start fresh.\n"
+            "Click 'No' to continue and append to the current session."
+        )
+        ctk.CTkLabel(dialog, text=msg, wraplength=400, justify="left").pack(pady=20, padx=20)
+        btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
+        btn_frame.pack(pady=10)
+
+        ctk.CTkButton(btn_frame, text="Yes (Start Fresh)", command=on_yes, width=120, fg_color="#e74c3c", hover_color="#c0392b").pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text="No (Append)", command=on_no, width=120, fg_color="#2ecc71", hover_color="#27ae60").pack(side="left", padx=5)
+        ctk.CTkButton(btn_frame, text="Cancel", command=on_cancel, width=80, fg_color="transparent", border_width=1).pack(side="left", padx=5)
+
+        self.wait_window(dialog)
+        answer = result[0]
+        if answer is True:
+            self._hosts.clear()
+            self._current_host = None
+            self._host_listbox.delete(0, "end")
+            if clear_port_table:
+                self._port_table.delete("1.0", "end")
+            self._detail_host_lbl.configure(text="Select a host →")
+            self._log_text.delete("1.0", "end")
+            self._log_lines = 0
+            self._update_stats()
+        elif answer is False:
+            self._log_text.insert("end", "\n" + "=" * 60 + "\n[*] APPENDING NEW SCAN\n" + "=" * 60 + "\n\n")
+            self._log_text.see("end")
+        return answer
+
     def _start_scan(self) -> None:
         if self._running:
+            return
+        if not shutil.which("nmap"):
+            _error_dialog(
+                self,
+                "Nmap Not Found",
+                "The 'nmap' binary was not found in PATH.\n\n"
+                "Install Nmap (e.g. sudo apt install nmap) or use Smart Scan for built-in discovery.",
+            )
             return
         if not self._target_var.get().strip():
             self._status_var.set("Enter a target IP/hostname before running.")
@@ -533,61 +626,31 @@ class DashboardView(ctk.CTkFrame):
             return
 
         if self._hosts:
-            dialog = ctk.CTkToplevel(self)
-            dialog.title("Existing Session")
-            dialog.geometry("450x200")
-            def _apply():
-                try: dialog.transient(self.winfo_toplevel())
-                except: pass
-                dialog.grab_set()
-            dialog.after(100, _apply)
-
-            result = [None]
-            def on_yes(): result[0] = True; dialog.destroy()
-            def on_no(): result[0] = False; dialog.destroy()
-            def on_cancel(): dialog.destroy()
-
-            msg = (
-                "You have an existing session. Do you want to start a NEW session (wiping old results)?\n\n"
-                "Click 'Yes' to start fresh.\n"
-                "Click 'No' to continue and append to the current session."
-            )
-            ctk.CTkLabel(dialog, text=msg, wraplength=400, justify="left").pack(pady=20, padx=20)
-            btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
-            btn_frame.pack(pady=10)
-
-            ctk.CTkButton(btn_frame, text="Yes (Start Fresh)", command=on_yes, width=120, fg_color="#e74c3c", hover_color="#c0392b").pack(side="left", padx=5)
-            ctk.CTkButton(btn_frame, text="No (Append)", command=on_no, width=120, fg_color="#2ecc71", hover_color="#27ae60").pack(side="left", padx=5)
-            ctk.CTkButton(btn_frame, text="Cancel", command=on_cancel, width=80, fg_color="transparent", border_width=1).pack(side="left", padx=5)
-
-            self.wait_window(dialog)
-            answer = result[0]
-
-            if answer is None:
+            if self._confirm_existing_session(clear_port_table=True) is None:
                 return
-            elif answer is True: # Start fresh
-                self._hosts.clear()
-                self._host_listbox.delete(0, "end")
-                self._port_table.delete("1.0", "end")
-                self._log_text.delete("1.0", "end")
         else:
             self._hosts.clear()
+            self._current_host = None
             self._host_listbox.delete(0, "end")
             self._port_table.delete("1.0", "end")
             self._log_text.delete("1.0", "end")
+            self._log_lines = 0
 
         self._scan_id = str(uuid.uuid4())
+        self._scan_token += 1
+        token = self._scan_token
+        self._stopped_by_user = False
         self._running = True
         self._run_btn.configure(state="disabled")
 
         cmd = self._build_command()
-        # Run the conflict manager: auto-fix rules may return a cleaned cmd;
-        # error-level rules block the scan entirely.
         cmd, preflight_msgs = self._log_preflight_warnings(cmd)
         if ConflictManager.has_errors(preflight_msgs):
             error_texts = [
                 text for sev, text in preflight_msgs if sev == "error"
             ]
+            self._cleanup_xml_tempfile(self._xml_tempfile)
+            self._xml_tempfile = None
             self._running = False
             self._run_btn.configure(state="normal")
             self._status_var.set("Scan blocked — fix errors first.")
@@ -601,64 +664,87 @@ class DashboardView(ctk.CTkFrame):
         self._log(f"[*] Starting scan: {self._command_used}\n")
         self._status_var.set("Scanning…")
 
-        threading.Thread(target=self._scan_worker, args=(cmd,), daemon=True).start()
+        threading.Thread(
+            target=self._scan_worker,
+            args=(cmd, token, self._xml_tempfile),
+            daemon=True,
+        ).start()
 
-    def _scan_worker(self, cmd: list[str]) -> None:
+    def _scan_worker(
+        self,
+        cmd: list[str],
+        token: int,
+        xml_path: str | None,
+    ) -> None:
         returncode: int | None = None
+        proc: subprocess.Popen[str] | None = None
         try:
-            self._scan_process = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
             )
+            with self._process_lock:
+                self._scan_process = proc
             current_host: str | None = None
-            for line in self._scan_process.stdout:  # type: ignore[union-attr]
-                self._event_queue.put({"type": "line", "text": line.rstrip()})
-                # Parse host
-                m_host = _HOST_RE.search(line)
-                if m_host:
-                    current_host = _normalize_host_label(m_host.group(1))
-                    self._event_queue.put({"type": "new_host", "host": current_host})
-                # Parse open port
-                m_port = _OPEN_PORT_RE.search(line)
-                if m_port and current_host:
-                    self._event_queue.put({
-                        "type": "open_port",
-                        "host": current_host,
-                        "port": m_port.group("port"),
-                        "proto": m_port.group("proto"),
-                        "service": m_port.group("service"),
-                        "version": (m_port.group("version") or "").strip(),
-                    })
-                # Parse OS
-                m_os = _OS_RE.search(line)
-                if m_os and current_host:
-                    self._event_queue.put({"type": "os", "host": current_host, "os": m_os.group(1)})
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    self._event_queue.put({"type": "line", "text": line.rstrip(), "token": token})
+                    # Parse host (ignore explicit "[host down]" ping-sweep messages)
+                    if "[host down]" in line.lower():
+                        continue
+                    m_host = _HOST_RE.search(line)
+                    if m_host:
+                        current_host = _normalize_host_label(m_host.group(1))
+                        self._event_queue.put({"type": "new_host", "host": current_host, "token": token})
+                    m_port = _OPEN_PORT_RE.search(line)
+                    if m_port and current_host:
+                        self._event_queue.put({
+                            "type": "open_port",
+                            "host": current_host,
+                            "port": m_port.group("port"),
+                            "proto": m_port.group("proto"),
+                            "service": m_port.group("service"),
+                            "version": (m_port.group("version") or "").strip(),
+                            "token": token,
+                        })
+                    m_os = _OS_RE.search(line)
+                    if m_os and current_host:
+                        self._event_queue.put({"type": "os", "host": current_host, "os": m_os.group(1), "token": token})
 
-            returncode = self._scan_process.wait()
+            returncode = proc.wait()
         except FileNotFoundError:
-            self._event_queue.put({"type": "line", "text": "[!] nmap not found in PATH"})
+            self._event_queue.put({"type": "line", "text": "[!] nmap not found in PATH", "token": token})
         except Exception as exc:
-            self._event_queue.put({"type": "line", "text": f"[!] Error: {exc}"})
+            self._event_queue.put({"type": "line", "text": f"[!] Error: {exc}", "token": token})
         finally:
-            self._event_queue.put({"type": "done", "returncode": returncode})
+            with self._process_lock:
+                if self._scan_process is proc:
+                    self._scan_process = None
+            self._event_queue.put({
+                "type": "done",
+                "returncode": returncode,
+                "token": token,
+                "xml_path": xml_path,
+            })
 
     def _stop_scan(self) -> None:
-        if self._scan_process:
-            self._scan_process.terminate()
+        self._stopped_by_user = True
+        with self._process_lock:
+            proc = self._scan_process
+        if proc is not None:
             try:
-                # Wait for process to terminate with a timeout
-                self._scan_process.wait(timeout=5)
+                proc.terminate()
+                proc.wait(timeout=5)
             except Exception:
-                # If wait fails, force kill
                 try:
-                    self._scan_process.kill()
+                    proc.kill()
                 except Exception:
                     pass
-        # Immediately restore the UI state so the user can start a new scan
-        # without waiting for the worker thread's "done" event.
+        self._cleanup_xml_tempfile(self._xml_tempfile)
+        self._xml_tempfile = None
         self._running = False
         self._run_btn.configure(state="normal")
         self._status_var.set("Scan stopped by user.")
@@ -672,9 +758,12 @@ class DashboardView(ctk.CTkFrame):
                 self._handle_event(event)
         except queue.Empty:
             pass
-        self.after(100, self._poll_events)
+        if self.winfo_exists():
+            self.after(100, self._poll_events)
 
     def _handle_event(self, event: dict[str, Any]) -> None:
+        if event.get("token") not in (None, self._scan_token):
+            return
         etype = event["type"]
 
         if etype == "line":
@@ -695,8 +784,11 @@ class DashboardView(ctk.CTkFrame):
                 self._hosts[host] = HostRecord(host)
                 self._hosts[host].scan_id = self._scan_id
                 self._host_listbox.insert("end", f"  {host}")
-            
-            existing_port = next((p for p in self._hosts[host].ports if str(p["port"]) == str(event["port"]) and p["proto"] == event["proto"]), None)
+
+            existing_port = next(
+                (p for p in self._hosts[host].ports if str(p["port"]) == str(event["port"]) and p["proto"] == event["proto"]),
+                None,
+            )
             if existing_port:
                 existing_port["state"] = "open"
                 if event.get("service"):
@@ -726,6 +818,11 @@ class DashboardView(ctk.CTkFrame):
                 self._hosts[host].os_guess = event["os"]
 
         elif etype == "done":
+            xml_path = event.get("xml_path") or self._xml_tempfile
+            self._xml_tempfile = None
+            if self._stopped_by_user:
+                self._cleanup_xml_tempfile(xml_path)
+                return
             returncode = event.get("returncode")
             self._running = False
             self._run_btn.configure(state="normal")
@@ -740,14 +837,17 @@ class DashboardView(ctk.CTkFrame):
                     f"Scan complete — {len(self._hosts)} host(s) found at "
                     f"{datetime.now().strftime('%H:%M:%S')}"
                 )
-            # Enrich host records from the XML output file (richer version/OS data).
-            if self._xml_tempfile:
-                self._enrich_from_xml(self._xml_tempfile)
-                self._xml_tempfile = None
+            if xml_path:
+                self._enrich_from_xml(xml_path)
 
     # ── Display helpers ───────────────────────────────────────────────────────
 
     def _log(self, text: str) -> None:
+        self._log_lines += text.count("\n") or 1
+        if self._log_lines > self._LOG_MAX_LINES:
+            excess = self._log_lines - self._LOG_MAX_LINES
+            self._log_text.delete("1.0", f"{excess + 1}.0")
+            self._log_lines = self._LOG_MAX_LINES
         self._log_text.insert("end", text)
         self._log_text.see("end")
 
@@ -759,21 +859,21 @@ class DashboardView(ctk.CTkFrame):
             if not query or query in host.lower():
                 self._host_listbox.insert("end", f"  {host}")
 
-    def _load_user_presets(self) -> None:
-        """Load Command-Factory presets from ~/.redscan_presets.json.
+    def reload_user_presets(self) -> None:
+        """Reload Command-Factory presets from ~/.redscan_presets.json."""
+        self._load_user_presets()
 
-        Each entry is added to the preset ComboBox with the name as given.
-        Entries are prefixed with "[user] " to distinguish them from the
-        built-in catalogue presets.
-        """
+    def _load_user_presets(self) -> None:
+        """Load Command-Factory presets from ~/.redscan_presets.json."""
         if not _USER_PRESETS_PATH.exists():
             return
         try:
-            entries: list[dict[str, Any]] = json.loads(_USER_PRESETS_PATH.read_text())
+            entries: list[dict[str, Any]] = json.loads(_USER_PRESETS_PATH.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return
         if not isinstance(entries, list):
             return
+        self._user_presets.clear()
         added: list[str] = []
         for item in entries:
             if not isinstance(item, dict):
@@ -784,10 +884,8 @@ class DashboardView(ctk.CTkFrame):
                 display = f"[user] {name}"
                 self._user_presets[display] = command
                 added.append(display)
-        if added:
-            current = list(self._preset_combo.cget("values"))
-            new_values = current + [k for k in added if k not in current]
-            self._preset_combo.configure(values=new_values)
+        base_values = ["(none)"] + [p.key for p in PRESET_CATALOGUE]
+        self._preset_combo.configure(values=base_values + [k for k in added if k not in base_values])
 
     def _enrich_from_xml(self, xml_path: str) -> None:
         """Parse nmap's XML output and update host records with richer data.
@@ -932,9 +1030,14 @@ class DashboardView(ctk.CTkFrame):
         self._port_table.insert("end", "─" * 70 + "\n")
         advanced = self._show_advanced_var.get()
         for p in record.ports:
+            port_s = str(p.get("port") or "")
+            proto_s = str(p.get("proto") or "tcp")
+            state_s = str(p.get("state") or "open")
+            service_s = str(p.get("service") or "unknown")
+            version_s = str(p.get("version") or "")
             self._port_table.insert(
                 "end",
-                f"{p['port']:<8}{p['proto']:<8}{p.get('state', 'open'):<10}{p['service']:<16}{p['version']}\n",
+                f"{port_s:<8}{proto_s:<8}{state_s:<10}{service_s:<16}{version_s}\n",
             )
             scripts = p.get("scripts", [])
             if isinstance(scripts, list) and scripts:
@@ -944,9 +1047,10 @@ class DashboardView(ctk.CTkFrame):
                 if advanced:
                     for s in scripts[:2]:
                         if isinstance(s, dict):
-                            out = str(s.get("output", "")).splitlines()[0][:120]
-                            if out:
-                                self._port_table.insert("end", f"      • {s.get('id', 'script')}: {out}\n")
+                            raw_out = (s.get("output") or "").strip()
+                            out_lines = raw_out.splitlines()
+                            if out_lines:
+                                self._port_table.insert("end", f"      • {s.get('id', 'script')}: {out_lines[0][:120]}\n")
             if advanced:
                 if p.get("reason"):
                     self._port_table.insert("end", f"      reason: {p.get('reason')}\n")
@@ -978,7 +1082,7 @@ class DashboardView(ctk.CTkFrame):
     # ── Session persistence ───────────────────────────────────────────────────
 
     def _save_session(self) -> None:
-        from tkinter import filedialog
+        from tkinter import filedialog, messagebox
         path = filedialog.asksaveasfilename(
             defaultextension=".json",
             filetypes=[("RedScan Session", "*.json")],
@@ -990,8 +1094,11 @@ class DashboardView(ctk.CTkFrame):
             "command": self._command_used,
             "hosts": [h.to_dict() for h in self._hosts.values()],
         }
-        Path(path).write_text(json.dumps(data, indent=2))
-        self._status_var.set(f"Session saved → {path}")
+        try:
+            atomic_write_text(Path(path), json.dumps(data, indent=2))
+            self._status_var.set(f"Session saved → {path}")
+        except OSError as exc:
+            messagebox.showerror("Save Failed", f"Could not save session file:\n{exc}")
 
     def _load_session(self) -> None:
         from tkinter import filedialog, messagebox
@@ -1001,7 +1108,7 @@ class DashboardView(ctk.CTkFrame):
         if not path:
             return
         try:
-            data = json.loads(Path(path).read_text())
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             messagebox.showerror(
                 "Load Failed",
@@ -1009,7 +1116,10 @@ class DashboardView(ctk.CTkFrame):
             )
             return
         self._hosts.clear()
+        self._current_host = None
         self._host_listbox.delete(0, "end")
+        self._port_table.delete("1.0", "end")
+        self._detail_host_lbl.configure(text="Select a host →")
         for hd in data.get("hosts", []):
             try:
                 record = HostRecord.from_dict(hd)
@@ -1018,94 +1128,168 @@ class DashboardView(ctk.CTkFrame):
             self._hosts[record.host] = record
             self._host_listbox.insert("end", f"  {record.host}")
         self._command_used = data.get("command", "")
+        if self._hosts:
+            first_host = next(iter(self._hosts))
+            self._host_listbox.selection_set(0)
+            self._current_host = first_host
+            self._detail_host_lbl.configure(text=first_host)
+            self._refresh_port_table(first_host)
         self._update_stats()
         self._status_var.set(
             f"Session loaded — {len(self._hosts)} host(s) from {data.get('saved_at', 'unknown')}"
         )
 
+    def _import_xml(self) -> None:
+        """Import an existing Nmap XML (-oX) output file into the dashboard."""
+        from tkinter import filedialog, messagebox
+        if not _XML_PARSER_AVAILABLE or _parse_nmap_xml is None:
+            messagebox.showerror("XML Parser Unavailable", "xml_parser module could not be loaded.")
+            return
+        path = filedialog.askopenfilename(
+            title="Import Nmap XML Scan File",
+            filetypes=[("Nmap XML files", "*.xml"), ("All files", "*")],
+        )
+        if not path:
+            return
+        parsed = _parse_nmap_xml(path)
+        if not isinstance(parsed, dict) or not parsed.get("hosts"):
+            messagebox.showwarning("Import Failed", "No hosts found in the selected Nmap XML file.")
+            return
+        for h in parsed["hosts"]:
+            ip = next((a["addr"] for a in h.get("addresses", []) if a.get("type") == "ipv4"), None)
+            if not ip and h.get("addresses"):
+                ip = h["addresses"][0].get("addr")
+            if ip and ip not in self._hosts:
+                self._hosts[ip] = HostRecord(ip)
+                self._host_listbox.insert("end", f"  {ip}")
+        self._enrich_from_xml(path)
+        if parsed.get("args") and parsed["args"] != "Unknown":
+            self._command_used = str(parsed["args"])
+        if self._hosts and self._current_host is None:
+            first_host = next(iter(self._hosts))
+            self._host_listbox.selection_set(0)
+            self._current_host = first_host
+            self._detail_host_lbl.configure(text=first_host)
+            self._refresh_port_table(first_host)
+        self._status_var.set(f"Imported Nmap XML: {len(self._hosts)} host(s) loaded")
+
+    def _export_report(self) -> None:
+        """Export current dashboard findings as a self-contained HTML or Markdown report."""
+        from tkinter import filedialog, messagebox
+        if not self._hosts:
+            messagebox.showinfo("No Results", "Run a scan or import results before exporting a report.")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Export Engagement Report",
+            defaultextension=".html",
+            filetypes=[("HTML report", "*.html"), ("Markdown report", "*.md"), ("All files", "*")],
+        )
+        if not path:
+            return
+        hosts_payload = [h.to_dict() for h in self._hosts.values()]
+        cmds = [self._command_used] if self._command_used else []
+        try:
+            if path.lower().endswith(".md"):
+                content = generate_markdown_report(
+                    target=self._target_var.get().strip(),
+                    hosts=hosts_payload,
+                    commands=cmds,
+                )
+            else:
+                content = generate_html_report(
+                    target=self._target_var.get().strip(),
+                    hosts=hosts_payload,
+                    commands=cmds,
+                )
+            Path(path).write_text(content, encoding="utf-8")
+            self._status_var.set(f"Report exported to {Path(path).name}")
+        except OSError as exc:
+            messagebox.showerror("Export Failed", str(exc))
+
     # ── External API ─────────────────────────────────────────────────────────
 
-    def set_preset(self, preset_key: str) -> None:
-        """Public API: select a preset by key. Used by app.py to avoid
-        reaching into private widget state."""
-        self._preset_var.set(preset_key)
+    def set_preset(self, preset: ScanPreset | str) -> None:
+        """Public API: select a preset by key or full ScanPreset object."""
+        self._setting_preset = True
+        try:
+            if isinstance(preset, ScanPreset):
+                self._custom_preset_obj = preset
+                preset_key = preset.key
+            else:
+                self._custom_preset_obj = None
+                preset_key = preset
+            values = list(self._preset_combo.cget("values"))
+            if preset_key not in values:
+                self._preset_combo.configure(values=values + [preset_key])
+            self._preset_var.set(preset_key)
+        finally:
+            self._setting_preset = False
         self._refresh_ports_gate()
 
-    def start_scan(self) -> None:
-        """Public API: start a scan with the current target / preset / ports.
+    def focus_ports(self, ports: list[int]) -> None:
+        """Highlight or select a host matching *ports* and populate Ports entry."""
+        if not ports:
+            return
+        port_strs = {str(p) for p in ports}
+        if ConflictManager.needs_ports_input(["nmap", "-sT"]):
+            self._ports_var.set(",".join(str(p) for p in ports[:20]))
+        for idx, (host, rec) in enumerate(self._hosts.items()):
+            if any(str(p.get("port")) in port_strs for p in rec.ports):
+                self._host_listbox.selection_clear(0, "end")
+                self._host_listbox.selection_set(idx)
+                self._host_listbox.see(idx)
+                self._current_host = host
+                self._detail_host_lbl.configure(text=host)
+                self._refresh_port_table(host)
+                break
 
-        Delegates to the internal _start_scan() so that callers (e.g. app.py
-        when a preset is activated from the Preset Browser) do not depend on
-        the private method name.
-        """
+    def start_scan(self) -> None:
+        """Public API: start a scan with the current target / preset / ports."""
         self._start_scan()
 
     def run_custom_command(self, command_str: str) -> None:
-        """Called from Command Factory to run a free-form command string."""
+        """Called from Command Factory or Smart Scan to run a free-form command string."""
         import shlex
+        if not shutil.which("nmap"):
+            _error_dialog(
+                self,
+                "Nmap Not Found",
+                "The 'nmap' binary was not found in PATH.\n\nInstall Nmap to run enumeration commands.",
+            )
+            return
+        if self._running:
+            _error_dialog(self, "Scan Already Running", "Stop the current scan before starting another.")
+            return
         try:
             parts = shlex.split(command_str)
         except ValueError:
-            # Malformed quoting — fall back to simple split so the user at
-            # least sees something rather than a silent failure.
             parts = command_str.split()
         if not parts:
             return
-            
+
         if self._hosts:
-            dialog = ctk.CTkToplevel(self)
-            dialog.title("Existing Session")
-            dialog.geometry("450x200")
-            def _apply():
-                try: dialog.transient(self.winfo_toplevel())
-                except: pass
-                dialog.grab_set()
-            dialog.after(100, _apply)
-
-            result = [None]
-            def on_yes(): result[0] = True; dialog.destroy()
-            def on_no(): result[0] = False; dialog.destroy()
-            def on_cancel(): dialog.destroy()
-
-            msg = (
-                "You have an existing session. Do you want to start a NEW session (wiping old results)?\n\n"
-                "Click 'Yes' to start fresh.\n"
-                "Click 'No' to continue and append to the current session."
-            )
-            ctk.CTkLabel(dialog, text=msg, wraplength=400, justify="left").pack(pady=20, padx=20)
-            btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
-            btn_frame.pack(pady=10)
-
-            ctk.CTkButton(btn_frame, text="Yes (Start Fresh)", command=on_yes, width=120, fg_color="#e74c3c", hover_color="#c0392b").pack(side="left", padx=5)
-            ctk.CTkButton(btn_frame, text="No (Append)", command=on_no, width=120, fg_color="#2ecc71", hover_color="#27ae60").pack(side="left", padx=5)
-            ctk.CTkButton(btn_frame, text="Cancel", command=on_cancel, width=80, fg_color="transparent", border_width=1).pack(side="left", padx=5)
-
-            self.wait_window(dialog)
-            answer = result[0]
-
+            answer = self._confirm_existing_session(clear_port_table=False)
             if answer is None:
                 return
-            elif answer is True: # Start fresh
-                self._hosts.clear()
-                self._host_listbox.delete(0, "end")
-                self._log_text.delete("1.0", "end")
+            if answer is True:
                 self._scan_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-            else: # Append
-                self._log_text.insert("end", "\n" + "="*60 + "\n[*] APPENDING NEW SCAN\n" + "="*60 + "\n\n")
-                self._log_text.see("end")
         else:
             self._scan_id = datetime.now().strftime("%Y%m%d_%H%M%S")
             self._log_text.delete("1.0", "end")
-        
-        target = parts[-1] if not parts[-1].startswith("-") else "127.0.0.1"
+            self._log_lines = 0
+
+        target = parts[-1] if len(parts) > 1 and not parts[-1].startswith("-") else "127.0.0.1"
         self._target_var.set(target)
         self._preset_var.set("(none)")
         self._ports_var.set("")
         self._refresh_ports_gate()
-        
+
+        self._scan_token += 1
+        token = self._scan_token
+        self._stopped_by_user = False
         self._running = True
         self._run_btn.configure(state="disabled")
-        # Route command-factory commands through ConflictManager as well.
+
         clean_cmd, preflight_msgs = self._log_preflight_warnings(parts)
         if ConflictManager.has_errors(preflight_msgs):
             error_texts = [text for sev, text in preflight_msgs if sev == "error"]
@@ -1118,10 +1302,22 @@ class DashboardView(ctk.CTkFrame):
                 "\n\n".join(error_texts),
             )
             return
+
+        # Inject XML enrichment output unless the custom command already chose -oX.
+        if "-oX" not in clean_cmd:
+            self._xml_tempfile = self._new_xml_tempfile()
+            clean_cmd = self._inject_ox_flag(clean_cmd, self._xml_tempfile)
+        else:
+            self._xml_tempfile = None
+
         self._command_used = " ".join(clean_cmd)
         self._log(f"[*] Command Factory → {self._command_used}\n")
         self._status_var.set("Scanning…")
-        threading.Thread(target=self._scan_worker, args=(clean_cmd,), daemon=True).start()
+        threading.Thread(
+            target=self._scan_worker,
+            args=(clean_cmd, token, self._xml_tempfile),
+            daemon=True,
+        ).start()
 
     def load_from_smart_scan(
         self, endpoints: list[dict[str, Any]], rate: float
@@ -1147,8 +1343,9 @@ class DashboardView(ctk.CTkFrame):
             self._hosts[host].ports.append({
                 "port": port,
                 "proto": "tcp",
-                "service": "—",
-                "version": "(Smart Scan — run -sV for details)",
+                "state": "open",
+                "service": ep.get("service") or "—",
+                "version": ep.get("banner") or "(Smart Scan — run -sV for details)",
             })
 
         self._command_used = (
@@ -1183,10 +1380,13 @@ def _error_dialog(parent: ctk.CTkFrame, title: str, message: str) -> None:
     dlg = _ctk.CTkToplevel(parent)
     dlg.title(title)
     dlg.geometry("480x200")
-    def _apply():
-        try: dlg.transient(parent.winfo_toplevel())
-        except: pass
-        dlg.grab_set()
+    def _apply() -> None:
+        try:
+            if dlg.winfo_exists():
+                dlg.transient(parent.winfo_toplevel())
+                dlg.grab_set()
+        except tk.TclError:
+            pass
     dlg.after(100, _apply)
     dlg.configure(fg_color="#1a0a0a")
 

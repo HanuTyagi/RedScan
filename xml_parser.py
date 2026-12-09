@@ -1,10 +1,15 @@
-import xml.etree.ElementTree as ET
 import os
+import re
+import xml.etree.ElementTree as ET
+
 
 def parse_nmap_xml(xml_file):
     """Parses an Nmap XML output file and returns structured insights."""
     if not os.path.exists(xml_file):
         print(f"[!] XML Parser Error: File '{xml_file}' not found.")
+        return None
+
+    if os.path.getsize(xml_file) == 0:
         return None
 
     try:
@@ -61,13 +66,13 @@ def parse_nmap_xml(xml_file):
         ports_elem = host.find('ports')
         if ports_elem is not None:
             for port in ports_elem.findall('port'):
-                port_id = port.attrib.get('portid')
-                protocol = port.attrib.get('protocol')
+                port_id = port.attrib.get('portid') or ''
+                protocol = port.attrib.get('protocol') or 'tcp'
                 state_elem = port.find('state')
-                state = state_elem.attrib.get('state') if state_elem is not None else 'Unknown'
+                state = (state_elem.attrib.get('state') if state_elem is not None else None) or 'Unknown'
                 
                 service_elem = port.find('service')
-                service_name = service_elem.attrib.get('name') if service_elem is not None else 'Unknown'
+                service_name = (service_elem.attrib.get('name') if service_elem is not None else None) or 'Unknown'
                 service_product = service_elem.attrib.get('product', '') if service_elem is not None else ''
                 service_version = service_elem.attrib.get('version', '') if service_elem is not None else ''
                 service_extrainfo = service_elem.attrib.get('extrainfo', '') if service_elem is not None else ''
@@ -77,9 +82,12 @@ def parse_nmap_xml(xml_file):
                 # Scripts attached to this port
                 scripts = []
                 for script in port.findall('script'):
+                    script_out = script.attrib.get('output')
+                    if script_out is None:
+                        script_out = script.text or ''
                     scripts.append({
-                        "id": script.attrib.get('id'),
-                        "output": script.text
+                        "id": script.attrib.get('id') or 'script',
+                        "output": script_out,
                     })
 
                 host_data["ports"].append({
@@ -171,9 +179,12 @@ def display_insights(scan_info):
                 
                 # Print script output if any
                 for script in p['scripts']:
-                    print(f"      [*] Script ({script['id']}):")
-                    for line in script['output'].split('\\n'): # Handle escaped newlines
-                        print(f"          {line.strip()}")
+                    print(f"      [*] Script ({script.get('id', 'script')}):")
+                    raw_output = script.get('output') or ''
+                    for line in re.split(r"\r?\n|\\n", raw_output):
+                        stripped = line.strip()
+                        if stripped:
+                            print(f"          {stripped}")
             print("    --------------------------------------------------------")
         else:
             print("  > Ports       : No open ports discovered.")

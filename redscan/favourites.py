@@ -27,6 +27,8 @@ import json
 import threading
 from pathlib import Path
 
+from .utils import atomic_write_text
+
 _DEFAULT_PATH = Path.home() / ".redscan_favourites.json"
 
 
@@ -42,7 +44,7 @@ class FavouritesStore:
 
     def _load(self) -> set[str]:
         try:
-            data = json.loads(self._path.read_text())
+            data = json.loads(self._path.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 return set(str(k) for k in data)
         except (OSError, json.JSONDecodeError, ValueError):
@@ -51,7 +53,7 @@ class FavouritesStore:
 
     def _save(self) -> None:
         try:
-            self._path.write_text(json.dumps(sorted(self._keys), indent=2))
+            atomic_write_text(self._path, json.dumps(sorted(self._keys), indent=2))
         except OSError:
             pass  # non-fatal; in-memory state is still correct
 

@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .models import ScanHistoryEntry, ScanRequest, ScanResponse
+from .utils import atomic_write_text
 
 
 class ScanHistoryStore:
@@ -39,6 +40,7 @@ class ScanHistoryStore:
             target_hosts=list(request.target_hosts),
             preset_key=request.preset_key,
             open_count=len(response.discovery.open_endpoints),
+            open_ports=sorted({ep.port for ep in response.discovery.open_endpoints}),
             command_str=response.command.command_str,
             risk_level=response.analysis.risk_level,
         )
@@ -55,7 +57,10 @@ class ScanHistoryStore:
     def clear(self) -> None:
         """Delete all history entries."""
         with self._lock:
-            self._path.write_text("[]")
+            try:
+                atomic_write_text(self._path, "[]")
+            except OSError:
+                pass
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
@@ -66,7 +71,7 @@ class ScanHistoryStore:
             if len(raw) > self._MAX_ENTRIES:
                 raw = raw[-self._MAX_ENTRIES:]
             try:
-                self._path.write_text(json.dumps(raw, indent=2))
+                atomic_write_text(self._path, json.dumps(raw, indent=2))
             except OSError:
                 pass  # Non-fatal; history is a best-effort feature
 
@@ -84,6 +89,7 @@ class ScanHistoryStore:
             if not self._path.exists():
                 return []
             try:
-                return json.loads(self._path.read_text())
+                data = json.loads(self._path.read_text(encoding="utf-8"))
+                return data if isinstance(data, list) else []
             except (OSError, json.JSONDecodeError):
                 return []

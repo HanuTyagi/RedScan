@@ -1,14 +1,14 @@
+import ipaddress
 import subprocess
 import sys
-import re
-import os
-import ctypes
-import ipaddress
+from typing import Any
+
+from redscan.utils import is_privileged_user
 
 # ==========================================
 # 1. REDSCAN PRESET LIBRARY (NESTED ARCHITECTURE)
 # ==========================================
-PRESETS = {
+PRESETS: dict[str, Any] = {
     "1": {
         "category": "Reconnaissance & Discovery",
         "subcategories": {
@@ -67,10 +67,7 @@ PRESETS = {
 # ==========================================
 def check_privileges():
     """Checks if the script is running with Root/Administrator privileges."""
-    try:
-        return os.geteuid() == 0  # Unix/Linux
-    except AttributeError:
-        return ctypes.windll.shell32.IsUserAnAdmin() != 0  # Windows
+    return is_privileged_user()
 
 def is_ip_address(target):
     """Checks if the target is an IP or localhost to prevent script errors."""
@@ -98,22 +95,26 @@ def pre_flight_checks(scan_data, target, port_flags, is_root):
 
     # Check 2: SMB Scripts without restricted ports
     if any(s.startswith("smb-") for s in scripts):
-        if not any("-p" in f for f in all_flags) and "-p-" not in all_flags:
+        has_explicit_ports = any(
+            f == "-p" or f == "-p-" or (f.startswith("-p") and len(f) > 2 and f[2].isdigit())
+            for f in all_flags
+        )
+        if not has_explicit_ports:
             warnings.append(
                 "[!] EFFICIENCY WARNING: Running SMB scripts without restricting to ports 139/445.\n"
                 "    This will scan unnecessary ports and heavily delay the output."
             )
 
     # Check 3: Connect Scan (-sT) fundamentally conflicts with Fragmentation (-f)
-    if "-sT" in all_flags and ("-f" in all_flags or "--mtu" in all_flags):
+    if "-sT" in all_flags and ("-f" in all_flags or "-ff" in all_flags or "--mtu" in all_flags):
         warnings.append(
             "[!] FATAL CONFLICT: TCP Connect scans (-sT) rely on the OS socket API and cannot be fragmented (-f/--mtu).\n"
             "    The orchestrator will likely crash."
         )
 
     # Check 4: Root Privilege Verification for Raw Sockets
-    privileged_flags = ["-O", "-sS", "-sU", "-f", "-sX"]
-    if not is_root and any(flag in all_flags for flag in privileged_flags):
+    privileged_flags = {"-O", "-sS", "-sU", "-f", "-ff", "--mtu", "-sX", "-sF", "-sN", "-sA", "-sW"}
+    if not is_root and any(flag in privileged_flags for flag in all_flags):
         warnings.append(
             "[!] PRIVILEGE WARNING: This scan utilizes raw socket flags (e.g., -sS, -O, -f) which require Root/Admin privileges.\n"
             "    Nmap will likely fail or forcefully downgrade your scan to a standard TCP Connect (-sT)."
@@ -130,7 +131,9 @@ def get_port_selection():
 
     choice = input("Select Scope > ").strip()
     if choice == '2': return ["-p-"]
-    if choice == '3': return ["-p", input("Enter ports: ").strip()]
+    if choice == '3':
+        custom = input("Enter ports: ").strip()
+        return ["-p", custom] if custom else []
     return []
 
 def build_and_run_scan(scan_data, target, is_root):
@@ -148,23 +151,23 @@ def build_and_run_scan(scan_data, target, is_root):
 
         if input("Do you want to force execution anyway? (y/N): ").strip().lower() != 'y':
             print("[*] Scan aborted. Returning to menu.")
-            return
+            return False, ""
 
     # Construct Command
-    command = ["nmap"] + scan_data["flags"] + port_flags
-    
-    if "output_xml" in scan_data and scan_data["output_xml"]:
+    command = ["nmap"] + list(scan_data.get("flags", [])) + port_flags
+
+    if scan_data.get("output_xml"):
         command.extend(["-oX", scan_data["output_xml"]])
 
-    if scan_data["scripts"]:
+    if scan_data.get("scripts"):
         command.extend(["--script", ",".join(scan_data["scripts"])])
-    if scan_data["script_args"]:
+    if scan_data.get("script_args"):
         command.extend(["--script-args", ",".join(scan_data["script_args"])])
 
     command.append(target)
 
     print("\n" + "="*60)
-    print(f"[*] ORCHESTRATOR ENGAGED")
+    print("[*] ORCHESTRATOR ENGAGED")
     print(f"[*] Command: {' '.join(command)}")
     print("="*60 + "\n")
 
@@ -172,11 +175,14 @@ def build_and_run_scan(scan_data, target, is_root):
     process = None
     try:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        for line in process.stdout:
-            print(line, end="")
-        process.wait()
+        if process.stdout is not None:
+            for line in process.stdout:
+                print(line, end="")
+        returncode = process.wait()
         print("\n" + "="*60 + "\n[*] Scan Complete.\n" + "="*60)
-        return True, " ".join(command) # Indicate success and return command
+        if returncode != 0:
+            print(f"[!] Warning: nmap exited with code {returncode}.")
+        return returncode == 0, " ".join(command)
     except FileNotFoundError:
         print("[!] Critical Error: Nmap binary not found in system PATH.")
         return False, ""
@@ -184,6 +190,10 @@ def build_and_run_scan(scan_data, target, is_root):
         print("\n[!] Scan aborted by user.")
         if process:
             process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
         return False, ""
 
 # ==========================================

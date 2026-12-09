@@ -14,7 +14,7 @@ from typing import Any
 import customtkinter as ctk
 
 from gui.styles import (
-    APP_APPEARANCE, APP_COLOR_THEME, BG_PRIMARY, BG_SECONDARY, FONT_H1,
+    APP_APPEARANCE, APP_COLOR_THEME, BG_SECONDARY, FONT_H1,
     FONT_SMALL, NAV_ITEMS, PAD, PAD_S, SIDEBAR_W, TEXT_MUTED, TEXT_PRIMARY,
     WINDOW_H, WINDOW_W,
 )
@@ -24,6 +24,7 @@ from gui.views.llm_panel import LLMInsightsView
 from gui.views.preset_browser import PresetBrowserView
 from gui.views.smart_scan import SmartScanView
 from redscan.preset_library import ScanPreset
+from redscan.utils import atomic_write_text
 
 
 def _build_window_icon(root: ctk.CTk) -> None:
@@ -56,16 +57,12 @@ class RedScanApp(ctk.CTk):
     # ── Window close ─────────────────────────────────────────────────────────
 
     def _on_close(self) -> None:
-        """Stop any running nmap process before destroying the window.
-
-        Without this handler, closing the window while a scan is in progress
-        leaves an orphaned nmap subprocess running until the scan naturally
-        finishes.
-        """
-        try:
-            self._dashboard._stop_scan()
-        except Exception:
-            pass
+        """Stop any running scans before destroying the window."""
+        for view in (self._dashboard, self._smart_scan):
+            try:
+                view._stop_scan()
+            except Exception:
+                pass
         self.destroy()
 
     # ── Layout ────────────────────────────────────────────────────────────────
@@ -106,7 +103,10 @@ class RedScanApp(ctk.CTk):
             on_hosts_discovered=self._on_smart_scan_results,
             on_run_nmap_command=self._on_smart_scan_nmap,
         )
-        self._llm_panel = LLMInsightsView(self._content)
+        self._llm_panel = LLMInsightsView(
+            self._content,
+            on_jump_to_dashboard=self._on_llm_jump_to_dashboard,
+        )
 
         self._views: dict[str, ctk.CTkFrame] = {
             "presets":    self._preset_browser,
@@ -190,7 +190,7 @@ class RedScanApp(ctk.CTk):
         Users may want to adjust target/ports first, then click Run manually.
         """
         self._show_view("dashboard")
-        self._dashboard.set_preset(preset.key)
+        self._dashboard.set_preset(preset)
 
     def _on_preset_to_factory(self, preset: ScanPreset) -> None:
         """Preset Library: load a preset into the Command Factory canvas."""
@@ -210,9 +210,15 @@ class RedScanApp(ctk.CTk):
         try:
             existing: list[dict[str, Any]] = []
             if preset_path.exists():
-                existing = json.loads(preset_path.read_text())
+                try:
+                    loaded = json.loads(preset_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        existing = loaded
+                except (OSError, json.JSONDecodeError):
+                    existing = []
             existing.append({"name": name, "description": desc, "command": command})
-            preset_path.write_text(json.dumps(existing, indent=2))
+            atomic_write_text(preset_path, json.dumps(existing, indent=2))
+            self._dashboard.reload_user_presets()
             _info_dialog(self, "Preset Saved", f"'{name}' saved to {preset_path}")
         except OSError as exc:
             _info_dialog(self, "Save Failed", f"Could not write presets file:\n{exc}")
@@ -227,6 +233,11 @@ class RedScanApp(ctk.CTk):
         """Dashboard: open AI Insights with the current scan context."""
         self._llm_panel.load_context(hosts, command)
         self._show_view("llm")
+
+    def _on_llm_jump_to_dashboard(self, ports: list[int]) -> None:
+        """LLM Insights: return to Dashboard and highlight/prefill ports."""
+        self._dashboard.focus_ports(ports)
+        self._show_view("dashboard")
 
     def _on_smart_scan_nmap(self, command: str) -> None:
         """Smart Scan breakpoint: run the user-configured nmap command on the Dashboard."""
@@ -255,10 +266,13 @@ def _info_dialog(parent: ctk.CTk | ctk.CTkFrame, title: str, message: str) -> No
     dlg = ctk.CTkToplevel(parent)
     dlg.title(title)
     dlg.geometry("400x160")
-    def _apply():
-        try: dlg.transient(parent.winfo_toplevel())
-        except: pass
-        dlg.grab_set()
+    def _apply() -> None:
+        try:
+            if dlg.winfo_exists():
+                dlg.transient(parent.winfo_toplevel())
+                dlg.grab_set()
+        except tk.TclError:
+            pass
     dlg.after(100, _apply)
     ctk.CTkLabel(dlg, text=message, font=FONT_SMALL, wraplength=360, justify="left").pack(
         padx=PAD, pady=PAD

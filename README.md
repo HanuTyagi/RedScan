@@ -1,6 +1,6 @@
 # RedScan – Network Intelligence Platform
 
-Conference-demo-ready RedScan with a **unified GUI** and a full backend engine.
+A network reconnaissance and enumeration platform combining a **target-aware adaptive Smart Scan engine**, a **visual CustomTkinter desktop GUI**, a **FastAPI REST/streaming/jobs service**, and **AI-assisted analysis**.
 
 ---
 
@@ -8,13 +8,13 @@ Conference-demo-ready RedScan with a **unified GUI** and a full backend engine.
 
 | Layer | Description |
 |---|---|
+| ⚡ **Smart Scan** | Target-aware PID+AIMD rate controller with per-host SRTT/RTTVAR adaptive timeouts, stealth/polite/balanced/aggressive/auto profiles, jittered host-interleaved scheduling, shared raw-SYN demultiplexing, IP fragmentation, protocol-aware UDP probes, banner/TLS inspection, and scope exclusions |
 | 🎯 **Preset Library** | 80+ expert scanning profiles across 9 categories; presets can belong to multiple categories simultaneously |
 | 🔧 **Command Factory** | Visual flag canvas builder with real-time conflict resolution and "Save as Preset" |
-| 📊 **Scan Dashboard** | Real-time host/port table, XML enrichment for richer version data, session save/load, live log |
-| ⚡ **Smart Scan** | Adaptive PID+AIMD rate controller; calibration accepts RST replies as valid RTT samples |
-| 🤖 **AI Insights** | Pluggable LLM analysis (OpenAI, Gemini, or built-in Mock); provider config persists across restarts |
-| 🌐 **FastAPI service** | REST + NDJSON streaming API with optional X-API-Key auth and per-IP rate limiting |
-| 🧠 **Conflict Manager** | Rule-based engine that auto-fixes silent incompatibilities and warns about advisory conflicts before every scan |
+| 📊 **Scan Dashboard** | Real-time host/port table, Nmap XML import & enrichment, HTML/Markdown engagement reports, session save/load |
+| 🤖 **AI Insights** | Pluggable LLM analysis via OpenAI (`gpt-4o`), Google Gemini (`google-genai` Interactions API, `gemini-4-hydrogen`), or offline Mock; `0600` config persistence + env-var key fallback |
+| 🌐 **FastAPI Service** | Sync/streaming/async-job scan API with `X-API-Key` timing-safe auth, proxy-gated rate limiting, baseline diffing, and Markdown/HTML report generation |
+| 🧠 **Conflict Manager** | Rule-based engine that auto-fixes silent incompatibilities and flags privilege/safety/performance issues before every scan |
 
 ---
 
@@ -40,79 +40,46 @@ duplicating the underlying object.
 
 ### Navigation (Lazy Loading)
 
-The Preset Library now uses a two-stage navigation model:
+The Preset Library uses a two-stage navigation model:
 
-1. **Landing page** — 3-column grid of category tiles, each showing the icon, name, and
-   preset count.  No preset data is loaded until a tile is clicked.
+1. **Landing page** — 3-column grid of category tiles showing icon, name, and preset count.
 2. **Category page** — 2-column card grid for the selected category, with a ← Back button.
-3. **Search mode** — typing in the search bar from any page performs a cross-category
-   full-text search (name, description, flags, script names).
+3. **Search mode** — typing in the search bar performs a cross-category full-text search (name, description, flags, script names).
 
 ---
 
 ## Dynamic Conflict Manager
 
-`redscan/conflict_manager.py` provides a **rule-based** conflict engine that is
-evaluated before every scan.  Rules are data objects — adding a new rule requires
-no changes to the dashboard or any other caller.
+`redscan/conflict_manager.py` provides a **rule-based** conflict engine evaluated before every scan. Rules are data objects — adding a new rule requires no changes to the dashboard or any other caller.
 
 ### Rule types
 
 | Type | Behaviour |
 |---|---|
 | `auto_fix` | Mutates the command list silently and logs an advisory |
-| `warning` | Logs a warning but does not mutate the command |
+| `warning` | Logs a warning without mutating the command |
+| `error` | Blocks execution until resolved |
 | `info` | Logs a neutral informational note |
 
-### Built-in rules (12)
+### Built-in rules
 
 | Rule name | Trigger | Action |
 |---|---|---|
 | `host_discovery_drops_ports` | `-sn` with a non-empty ports field | auto_fix |
+| `host_discovery_removes_embedded_port_flags` | `-sn` with `-p`/`-p-`/`-F`/`--top-ports` | auto_fix |
 | `sn_plus_sv_incompatible` | `-sn` + `-sV` | auto_fix – removes `-sV` |
 | `sn_plus_sc_incompatible` | `-sn` + `-sC` | auto_fix – removes `-sC` |
-| `frag_with_connect_scan` | `-f`/`--mtu` + `-sT` | auto_fix – removes frag flags |
+| `frag_with_connect_scan` | `-f`/`-ff`/`--mtu` + `-sT` | auto_fix – removes frag flags |
 | `conflicting_scan_types` | `-sS` + `-sT` | auto_fix – removes `-sT` |
 | `dns_brute_needs_domain` | `dns-brute` script + IP/localhost target | warning |
-| `raw_socket_without_root` | Raw-socket flag without root privileges | warning |
+| `raw_socket_without_root` | Raw-socket flag without root/`CAP_NET_RAW` privileges | error |
 | `udp_allports_very_slow` | `-sU -p-` | warning |
 | `stealth_defeated_by_aggressive_timing` | Stealth scan type + `-T5` | warning |
-| `os_detect_without_root` | `-O` without root | warning |
+| `os_detect_without_root` | `-O` without root/`CAP_NET_RAW` | warning |
 | `script_with_host_discovery_only` | `--script` + `-sn` | warning |
 | `decoy_with_connect_scan` | `-D` + `-sT` | warning |
 | `localhost_vuln_scan` | `vuln` script against localhost | info |
 | `aggressive_timing_with_brute` | `-T5` + brute-force script | warning |
-
-### Extending the rule set
-
-```python
-from redscan.conflict_manager import ConflictRule, ConflictManager
-
-my_rule = ConflictRule(
-    name="no_syn_on_port_443",
-    check=lambda cmd, target, ports, root: "-sS" in cmd and "443" in ports,
-    severity="warning",
-    message=lambda cmd, target, ports, root: "[!] Port 443 SYN scans are often rate-limited.",
-)
-
-manager = ConflictManager(rules=[*DEFAULT_RULES, my_rule])
-clean_cmd, messages = manager.apply(cmd, target, ports_str)
-```
-
----
-
-## Bug Fixes
-
-| File | Fix |
-|---|---|
-| `redscan/models.py` | `aimd_beta` validator changed to `lt=1` (paper specifies `0 < β < 1` strictly; `1.0` means zero backoff) |
-| `redscan/smart_scan.py` | Calibration RTT now accepted for `"closed"` (RST) replies, not only `"open"`; prevents the rate controller from staying pinned at `initial_rate` when the calibration host resets the connection |
-| `redscan/api.py` | Rate-limit env var (`REDSCAN_RATE_LIMIT`) is re-read on every request instead of frozen at import time; `_rate_buckets` dict is now pruned to prevent unbounded memory growth across unique client IPs |
-| `redscan/history.py` | `threading.Lock` → `threading.RLock`; `_load_raw` now acquires the lock so concurrent reads cannot race against writes |
-| `gui/views/llm_panel.py` | `_load_config()` now calls `_apply_config()` after restoring UI vars so the correct LLM pipeline is activated on startup (previously Mock was always used until the user manually clicked "Apply") |
-| `gui/views/llm_panel.py` | `_build_prompt()` now includes the nmap command in both prompt variants so the LLM sees what flags were used |
-| `gui/views/dashboard.py` | Added public `start_scan()` method; XML enrichment failure now logs an advisory instead of silently doing nothing |
-| `gui/app.py` | `WM_DELETE_WINDOW` handler added to terminate any running nmap process on window close; `_start_scan()` call replaced with public `start_scan()` |
 
 ---
 
@@ -122,6 +89,7 @@ clean_cmd, messages = manager.apply(cmd, target, ports_str)
 
 ```bash
 pip install -r requirements.txt
+# Nmap binary in PATH is used for Nmap execution/enrichment
 # A desktop display (X11 or Wayland) is required for the GUI
 ```
 
@@ -134,16 +102,21 @@ python gui_main.py
 ### Run the API server
 
 ```bash
-# Optional: enable auth and custom rate limit
+# Optional: enable auth, trusted proxy headers, and custom rate limit
 REDSCAN_API_KEY=secret REDSCAN_RATE_LIMIT=20 uvicorn app:app --reload
 ```
 
 API endpoints:
 
-- `GET  /health`
-- `POST /scan`              (requires `X-API-Key` header if `REDSCAN_API_KEY` is set)
-- `POST /scan/stream`       (NDJSON streaming)
-- `GET  /history`           (last 50 scan records)
+- `GET  /health`            (service health, Nmap availability, raw-socket capability, active job count)
+- `POST /scan`              (expand targets/exclusions, run Smart Scan, optional Nmap execution, baseline diff & AI analysis)
+- `POST /scan/stream`       (continuous NDJSON event stream from a single `SmartScanModule.discovery_stream` pass)
+- `POST /jobs`              (enqueue background scan job → `202 Accepted` with `job_id`)
+- `GET  /jobs`              (list background scan jobs)
+- `GET  /jobs/{job_id}`     (poll job progress and final `ScanResponse`)
+- `POST /jobs/{job_id}/cancel` (cancel an active scan job cleanly)
+- `POST /report`            (render a `ScanResponse` into Markdown or self-contained HTML via `?fmt=markdown|html`)
+- `GET  /history`           (recent scan records, `limit` in `1..200`)
 - `DELETE /history`         (clear all history)
 
 ### CLI (legacy)
@@ -168,34 +141,11 @@ python scan.py
 └──────────────┴─────────────────────────────────────────────────────┘
 ```
 
-**Preset Library** – Search/filter 80+ scans across 9 categories by name, description, or flags.
-Click a category tile to browse its presets, click *Run* to execute on the Dashboard, or
-*To Factory* to inspect the flags on the canvas.
-
-**Command Factory** – Pick flag pieces from the left palette; they snap to
-the canvas.  Single-select categories (scan type, timing, port scope) are
-automatically enforced – conflicting pieces disappear from the palette as soon
-as an incompatible piece is placed.  Hit *Run Command* to execute, or
-*Save as Preset* to reuse later.
-
-**Scan Dashboard** – Choose a target, preset (or "(none)" for defaults), and
-port range, then click *Run Scan*.  The host/port table populates in real time
-from Nmap's stdout.  Select a host to see its full port detail.  Post-scan
-XML enrichment provides richer version and OS information when available.
-Sessions can be saved to JSON and reloaded at any time.
-
-**Smart Scan** – Configure all PID+AIMD parameters via sliders (α, Kp, Ki, Kd,
-β, R_min, R_max, loss window, calibration ratio …).  A live rate-history chart
-shows the controller in action.  The calibration probe now treats RST replies
-as valid RTT samples so the rate controller converges correctly even when the
-calibration endpoint does not complete the TCP handshake.
-
-**AI Insights** – Select a provider (Mock/OpenAI/Gemini), enter an API key if
-needed, then click *Apply Configuration*.  The provider setting and API key are
-saved to `~/.redscan_config.json` and automatically re-applied on the next
-launch.  Click *AI Insights* to receive a risk summary and recommendations
-(the nmap command you ran is included in the prompt), or *What's Next?* for
-guided follow-up suggestions.
+- **Preset Library** – Search/filter 80+ scans across 9 categories, import/export custom presets, and manage favourites.
+- **Command Factory** – Visual flag canvas with conflict resolution, diff highlighting, and *Save as Preset*.
+- **Scan Dashboard** – Live Nmap execution, XML import (`📥 Import XML`), post-scan XML enrichment, session save/load, and HTML/Markdown engagement reports (`📑 Report`).
+- **Smart Scan** – Select strategy (`Auto`, `Stealth`, `Balanced`, `Aggressive`, `Polite`), specify target ranges/CIDRs and out-of-scope exclusions, tune PID/AIMD/jitter/per-host rate sliders, grab banners/TLS cert metadata, view detected network condition & rate-limiting, and launch Nmap with dynamically tuned RTT/rate flags or export reports.
+- **AI Insights** – Configure OpenAI, Google Gemini (`google-genai` Interactions API), or offline Mock (or use `GEMINI_API_KEY` / `OPENAI_API_KEY` environment variables), stream responses, compare providers side-by-side, and export Markdown summaries.
 
 ---
 
@@ -203,16 +153,23 @@ guided follow-up suggestions.
 
 ```
 redscan/
-  preset_library.py   80+ ScanPreset definitions across 9 categories; cross-category support
-  conflict_manager.py Rule-based nmap command conflict engine (auto-fix + warn)
-  smart_scan.py       Adaptive rate controller (EWMA + PID + AIMD)
+  api.py              FastAPI endpoints (auth, rate limiting, async jobs, streaming, reports)
+  ai_history.py       Thread-safe AI Q&A history store (0600 permissions)
   command_factory.py  Graph-based nmap command assembler (networkx)
-  runtime_parser.py   Async incremental output parser
-  llm.py              Pluggable LLM abstraction + MockLLMProvider
-  orchestrator.py     End-to-end pipeline orchestrator
-  api.py              FastAPI endpoints (auth, rate limiting, history)
-  history.py          Thread-safe JSON scan history store
-  models.py           Pydantic schemas
+  conflict_manager.py Rule-based nmap command conflict engine
+  favourites.py       Persistent preset favourites store
+  history.py          Thread-safe JSON scan history store (tracks open ports for learning/diffing)
+  llm.py              Shared OpenAI, Gemini (google-genai), and Mock LLM providers
+  models.py           Pydantic schemas & scope/budget validation
+  orchestrator.py     End-to-end discovery, optional Nmap XML execution, baseline diff & LLM pipeline
+  preset_io.py        Community preset import/export
+  preset_library.py   80+ ScanPreset definitions across 9 categories
+  presets.py          Preset lookup and conflict normalization
+  reporting.py        Markdown, HTML, and JSON engagement report generators
+  runtime_parser.py   Async incremental Nmap stdout parser
+  scan_checkpoint.py  Atomic checkpoint persistence for crash/abort resume
+  smart_scan.py       Target-aware adaptive scanner (SRTT/RTTVAR, PID+AIMD, raw SYN mux, banners)
+  utils.py            Scope expansion/exclusions, Linux CAP_NET_RAW check, atomic file writes
 
 gui/
   app.py              CTk main window + sidebar navigation
@@ -220,26 +177,24 @@ gui/
   views/
     preset_browser.py Scrollable preset card library
     command_factory.py Visual flag canvas
-    dashboard.py      Real-time scan results table + session I/O
-    smart_scan.py     Adaptive scan config panel + rate chart
-    llm_panel.py      LLM settings + AI insight display
+    dashboard.py      Real-time scan results table, XML import, session & report I/O
+    smart_scan.py     Adaptive scan config panel, telemetry & rate chart
+    llm_panel.py      LLM settings, streaming chat, comparison & severity tagging
 
 gui_main.py           GUI entry point
 app.py                FastAPI entry point (uvicorn)
-scan.py               Legacy CLI
-xml_parser.py         Post-scan XML enrichment helper
+main.py / scan.py     Interactive CLI scanners
+port_prober.py        Async standalone port prober
+session_manager.py    CLI session persistence helper
+xml_parser.py         Nmap XML parser & insight formatter
 ```
 
 ---
 
-## Tests
+## Static Verification
 
 ```bash
-python -m pytest -q
+python -m compileall -q redscan gui app.py gui_main.py main.py scan.py port_prober.py session_manager.py xml_parser.py
+ruff check --ignore W293,W291 redscan gui app.py gui_main.py main.py scan.py port_prober.py session_manager.py xml_parser.py
+ty check redscan main.py scan.py port_prober.py session_manager.py xml_parser.py app.py gui_main.py gui/views/llm_panel.py
 ```
-
-Tests cover preset library integrity (unique keys, aggressiveness values, cross-category
-placement, semantic hints), conflict manager rules (auto-fix mutations, warning triggers,
-false-positive checks, command immutability), LLM response parsing, host record
-serialization, smart scan discovery, runtime parser events, and API happy-path.
-

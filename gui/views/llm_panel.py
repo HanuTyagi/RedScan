@@ -36,169 +36,41 @@ import customtkinter as ctk
 from gui.styles import (
     ACCENT, ACCENT_HOVER, AGG_COLORS, BG_CARD, BG_SECONDARY, BTN_CORNER,
     CARD_CORNER, FONT_BODY, FONT_H1, FONT_H2, FONT_MONO_SM, FONT_SMALL,
-    PAD, PAD_S, TEXT_MUTED, TEXT_PRIMARY,
+    PAD, PAD_S, TEXT_MUTED,
 )
 from redscan.ai_history import AIHistoryStore
-from redscan.llm import LLMAnalysisPipeline, LLMProvider, MockLLMProvider, TokenCallback
+from redscan.llm import (
+    _RECOMMENDED_MODELS,
+    LLMAnalysisPipeline,
+    LLMProvider,
+    _normalize_gemini_model,
+    _parse_llm_response,
+    _resolve_api_key,
+    build_provider as _build_provider,
+)
 from redscan.models import Endpoint, LLMAnalysisRequest, LLMAnalysisResult
+from redscan.utils import atomic_write_text
 
 
-# ---------------------------------------------------------------------------
-# Real provider stubs (real calls only if API keys provided)
-# ---------------------------------------------------------------------------
-
-class OpenAIProvider(LLMProvider):
-    def __init__(self, api_key: str, model: str = "gpt-4o") -> None:
-        self._key = api_key
-        self._model = model
-
-    @property
-    def name(self) -> str:
-        return f"openai/{self._model}"
-
-    async def analyze(self, request: LLMAnalysisRequest, context: str = "insights") -> LLMAnalysisResult:
-        prompt = _build_prompt(request, context=context)
-        return await self.analyze_raw(prompt)
-
-    async def analyze_raw(self, prompt: str) -> LLMAnalysisResult:
+def _extract_cvss_scores(raw: str) -> list[str]:
+    """Extract numeric CVSS scores while ignoring version labels like 'CVSS v3.1'."""
+    scores: list[str] = []
+    pattern = re.compile(
+        r"\bCVSS(?:\s+v?[234](?:\.\d)?)?(?:\s+(?:base\s+)?score)?\s*[:=]\s*(\d{1,2}(?:\.\d+)?)\b"
+        r"|\bCVSS(?!\s+v)(?:\s+(?:base\s+)?score)?\s+(\d{1,2}(?:\.\d+)?)\b(?!\s*(?:vector|score|/|\(?\s*AV:))",
+        re.IGNORECASE,
+    )
+    for m in pattern.finditer(raw):
+        val = m.group(1) or m.group(2)
+        if not val:
+            continue
         try:
-            import openai  # type: ignore[import]
-            client = openai.AsyncOpenAI(api_key=self._key)
-            resp = await client.chat.completions.create(
-                model=self._model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=800,
-            )
-            raw = resp.choices[0].message.content or ""
-            return _parse_llm_response(raw, self.name)
-        except Exception as exc:
-            return LLMAnalysisResult(
-                provider=self.name,
-                summary=f"[OpenAI error] {exc}",
-                risk_level="low",
-                recommendations=[],
-            )
-
-    async def stream_raw(
-        self,
-        prompt: str,
-        history: list[dict[str, str]] | None = None,
-        on_token: "TokenCallback" = None,
-        system_prompt: str = "",
-    ) -> LLMAnalysisResult:
-        try:
-            import openai  # type: ignore[import]
-            client = openai.AsyncOpenAI(api_key=self._key)
-            messages: list[dict[str, str]] = []
-            if system_prompt:
-                messages.append({"role": "system", "content": system_prompt})
-            if history:
-                messages.extend(history)
-            messages.append({"role": "user", "content": prompt})
-            full_text = ""
-            stream = await client.chat.completions.create(
-                model=self._model,
-                messages=messages,
-                max_tokens=800,
-                stream=True,
-            )
-            async for chunk in stream:
-                try:
-                    if chunk.choices and len(chunk.choices) > 0:
-                        delta = chunk.choices[0].delta.content or ""
-                        if delta:
-                            full_text += delta
-                            if on_token is not None:
-                                on_token(delta)
-                except (AttributeError, IndexError, KeyError):
-                    # Skip malformed chunks
-                    continue
-            return _parse_llm_response(full_text, self.name)
-        except Exception as exc:
-            err = f"[OpenAI streaming error] {exc}"
-            if on_token is not None:
-                on_token(err)
-            return LLMAnalysisResult(
-                provider=self.name,
-                summary=err,
-                risk_level="low",
-                recommendations=[],
-            )
-
-
-class GeminiProvider(LLMProvider):
-    def __init__(self, api_key: str, model: str = "gemini-1.5-flash") -> None:
-        self._key = api_key
-        self._model = model
-
-    @property
-    def name(self) -> str:
-        return f"gemini/{self._model}"
-
-    async def analyze(self, request: LLMAnalysisRequest, context: str = "insights") -> LLMAnalysisResult:
-        prompt = _build_prompt(request, context=context)
-        return await self.analyze_raw(prompt)
-
-    async def analyze_raw(self, prompt: str) -> LLMAnalysisResult:
-        try:
-            import google.generativeai as genai  # type: ignore[import]
-            genai.configure(api_key=self._key)
-            model = genai.GenerativeModel(self._model)
-            # Run the synchronous SDK call in a thread pool so we don't block
-            # the event loop.  asyncio.to_thread is available in Python 3.9+.
-            resp = await asyncio.to_thread(model.generate_content, prompt)
-            raw = resp.text or ""
-            return _parse_llm_response(raw, self.name)
-        except Exception as exc:
-            return LLMAnalysisResult(
-                provider=self.name,
-                summary=f"[Gemini error] {exc}",
-                risk_level="low",
-                recommendations=[],
-            )
-
-    async def stream_raw(
-        self,
-        prompt: str,
-        history: list[dict[str, str]] | None = None,
-        on_token: "TokenCallback" = None,
-        system_prompt: str = "",
-    ) -> LLMAnalysisResult:
-        try:
-            import google.generativeai as genai  # type: ignore[import]
-            genai.configure(api_key=self._key)
-            model_obj = genai.GenerativeModel(
-                self._model,
-                system_instruction=system_prompt or None,
-            )
-            # Build conversation history for Gemini chat format.
-            gemini_history = [
-                {"role": "model" if msg["role"] == "assistant" else msg["role"], "parts": [msg["content"]]}
-                for msg in (history or [])
-            ]
-            full_text = ""
-
-            def _run_stream() -> None:
-                nonlocal full_text
-                chat = model_obj.start_chat(history=gemini_history)
-                for chunk in chat.send_message(prompt, stream=True):
-                    token = chunk.text or ""
-                    full_text += token
-                    if on_token is not None and token:
-                        on_token(token)
-
-            await asyncio.to_thread(_run_stream)
-            return _parse_llm_response(full_text, self.name)
-        except Exception as exc:
-            err = f"[Gemini streaming error] {exc}"
-            if on_token is not None:
-                on_token(err)
-            return LLMAnalysisResult(
-                provider=self.name,
-                summary=err,
-                risk_level="low",
-                recommendations=[],
-            )
+            score = float(val)
+        except ValueError:
+            continue
+        if 0.0 <= score <= 10.0:
+            scores.append(val)
+    return scores
 
 
 # ---------------------------------------------------------------------------
@@ -333,50 +205,6 @@ def _apply_template(template_name: str, request: LLMAnalysisRequest) -> str:
     return ""
 
 
-def _parse_llm_response(raw: str, provider: str) -> LLMAnalysisResult:
-    # Heuristic extraction: look for risk keyword and bullet points
-    lower = raw.lower()
-    risk: str = "medium"
-    if "high risk" in lower or "risk level: high" in lower or "risk: high" in lower:
-        risk = "high"
-    elif "low risk" in lower or "risk level: low" in lower or "risk: low" in lower:
-        risk = "low"
-    # Guard: Pydantic's Literal["low","medium","high"] will raise at runtime if an
-    # unexpected value slips through.
-    if risk not in {"low", "medium", "high"}:
-        risk = "medium"
-
-    # Match numbered list items.  Pattern captures the text after "N. " up to a
-    # sentence boundary, supporting both single-line ("1. foo. 2. bar.") and
-    # multi-line ("\n1. foo\n2. bar") LLM output formats.
-    recs = re.findall(r"\d+\.\s+([^.]+(?:\.[^.0-9][^.]*)?)", raw)
-    if not recs:
-        # Fall back to bullet lines
-        for line in raw.splitlines():
-            stripped = line.strip()
-            if stripped and stripped.startswith("-"):
-                recs.append(stripped.lstrip("-) ").strip())
-    if not recs:
-        recs = [raw[:200]]
-
-    # Truncate summary at the last sentence boundary before 500 chars so the
-    # displayed text is never cut mid-sentence.
-    if len(raw) > 500:
-        # Find the last period/exclamation/question that ends a sentence within
-        # the first 500 characters.
-        boundary = re.search(r"[.!?][^.!?]*$", raw[:500])
-        summary = raw[:boundary.end()].rstrip() if boundary else raw[:500]
-    else:
-        summary = raw
-
-    return LLMAnalysisResult(
-        provider=provider,
-        summary=summary,
-        risk_level=risk,  # type: ignore[arg-type]
-        recommendations=recs[:5],
-    )
-
-
 # ---------------------------------------------------------------------------
 # Settings dialog
 # ---------------------------------------------------------------------------
@@ -392,10 +220,14 @@ class _SettingsDialog(ctk.CTkToplevel):
         self.title("LLM Settings")
         self.geometry("480x560")
         self.resizable(False, False)
-        def _apply():
-            try: self.transient(parent.winfo_toplevel())
-            except: pass
-            self.grab_set()
+        def _apply() -> None:
+            if not self.winfo_exists():
+                return
+            try:
+                self.transient(parent.winfo_toplevel())
+                self.grab_set()
+            except tk.TclError:
+                pass
         self.after(100, _apply)
         self._on_apply = on_apply
         self._build()
@@ -448,7 +280,7 @@ class _SettingsDialog(ctk.CTkToplevel):
 
         self._model_combo = ctk.CTkComboBox(
             model_row, variable=self._model_var,
-            values=["gpt-4o", "gemini-1.5-flash", "gemini-2.0-flash", "gemini-1.5-pro"],
+            values=_RECOMMENDED_MODELS,
             font=FONT_SMALL,
         )
         self._model_combo.grid(row=0, column=0, sticky="ew", padx=(0, PAD_S))
@@ -514,22 +346,37 @@ class _SettingsDialog(ctk.CTkToplevel):
 
     def _fetch_models(self) -> None:
         provider = self._provider_var.get()
-        key = self._key_var.get().strip()
+        key = _resolve_api_key(provider, self._key_var.get())
         if provider != "Gemini" or not key:
             return
         self._fetch_btn.configure(state="disabled", text="...")
-        def fetch():
+
+        def fetch() -> None:
+            models: list[str] = []
             try:
-                import google.generativeai as genai
-                genai.configure(api_key=key)
-                models = [m.name.replace("models/", "") for m in genai.list_models() if "generateContent" in m.supported_generation_methods]
-                if models:
-                    self.after(0, lambda: self._model_combo.configure(values=models))
+                from google import genai
+
+                with genai.Client(api_key=key) as client:
+                    for m in client.models.list():
+                        name = getattr(m, "name", None)
+                        actions = getattr(m, "supported_actions", None) or []
+                        if name and "generateContent" in actions:
+                            models.append(name.replace("models/", ""))
             except Exception:
+                models = []
+
+            def _update_ui() -> None:
+                if not self.winfo_exists():
+                    return
+                if models:
+                    self._model_combo.configure(values=models)
+                self._fetch_btn.configure(state="normal", text="Fetch")
+
+            try:
+                self.after(0, _update_ui)
+            except tk.TclError:
                 pass
-            finally:
-                self.after(0, lambda: self._fetch_btn.configure(state="normal", text="Fetch"))
-        import threading
+
         threading.Thread(target=fetch, daemon=True).start()
 
     def _toggle_key(self) -> None:
@@ -585,10 +432,14 @@ class _HistoryDialog(ctk.CTkToplevel):
         super().__init__(parent)
         self.title("📜  AI Analysis History")
         self.geometry("700x480")
-        def _apply():
-            try: self.transient(parent.winfo_toplevel())
-            except: pass
-            self.grab_set()
+        def _apply() -> None:
+            if not self.winfo_exists():
+                return
+            try:
+                self.transient(parent.winfo_toplevel())
+                self.grab_set()
+            except tk.TclError:
+                pass
         self.after(100, _apply)
         self._store = store
         self._on_load = on_load
@@ -717,10 +568,14 @@ class _CompareDialog(ctk.CTkToplevel):
         super().__init__(parent)
         self.title("⚖  Multi-Provider Comparison")
         self.geometry("1000x540")
-        def _apply():
-            try: self.transient(parent.winfo_toplevel())
-            except: pass
-            self.grab_set()
+        def _apply() -> None:
+            if not self.winfo_exists():
+                return
+            try:
+                self.transient(parent.winfo_toplevel())
+                self.grab_set()
+            except tk.TclError:
+                pass
         self.after(100, _apply)
         self._prompt = prompt
         self._history = history
@@ -760,21 +615,21 @@ class _CompareDialog(ctk.CTkToplevel):
 
     @staticmethod
     def _provider_from_name(name: str, key: str, model: str = "") -> LLMProvider:
-        if name == "OpenAI":
-            return OpenAIProvider(key, model or "gpt-4o")
-        if name == "Gemini":
-            return GeminiProvider(key, model or "gemini-1.5-flash")
-        return MockLLMProvider()
+        return _build_provider(name, key, model)
+
+    def _safe_after(self, callback: Callable[..., None], *args: Any) -> None:
+        try:
+            if self.winfo_exists():
+                self.after(0, callback, *args)
+        except tk.TclError:
+            pass
 
     def _run_one(self, provider: LLMProvider, box_idx: int) -> None:
-        collected: list[str] = []
-
         def on_token(tok: str) -> None:
-            collected.append(tok)
             if box_idx == 1:
-                self.after(0, self._append_token_box1, tok)
+                self._safe_after(self._append_token_box1, tok)
             else:
-                self.after(0, self._append_token, tok)
+                self._safe_after(self._append_token, tok)
 
         loop = asyncio.new_event_loop()
         try:
@@ -803,36 +658,34 @@ class _CompareDialog(ctk.CTkToplevel):
         t2.start()
         t1.join()
         t2.join()
-        self.after(0, self._compare_done)
+        self._safe_after(self._compare_done)
+
+    def _append_to_box(self, box: ctk.CTkTextbox, tok: str) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+            box.insert("end", tok)
+            box.see("end")
+        except tk.TclError:
+            pass
 
     def _append_token_box1(self, tok: str) -> None:
-        try:
-            self._box1.insert("end", tok)
-            self._box1.see("end")
-        except Exception:
-            pass
+        self._append_to_box(self._box1, tok)
 
     def _append_token(self, tok: str) -> None:
-        try:
-            self._box2.insert("end", tok)
-        except Exception:
-            pass
+        self._append_to_box(self._box2, tok)
 
     def _compare_done(self) -> None:
         # Clear placeholder "Running…" if it's still the first content.
         try:
-            content = self._box1.get("1.0", "end").strip()
-            if content.startswith("Running…"):
-                self._box1.delete("1.0", "end")
-                self._box1.insert("end", content[len("Running…"):].lstrip())
-        except Exception:
-            pass
-        try:
-            content = self._box2.get("1.0", "end").strip()
-            if content.startswith("Running…"):
-                self._box2.delete("1.0", "end")
-                self._box2.insert("end", content[len("Running…"):].lstrip())
-        except Exception:
+            if not self.winfo_exists():
+                return
+            for box in (self._box1, self._box2):
+                content = box.get("1.0", "end").strip()
+                if content.startswith("Running…"):
+                    box.delete("1.0", "end")
+                    box.insert("end", content[len("Running…"):].lstrip())
+        except tk.TclError:
             pass
 
 
@@ -874,8 +727,10 @@ class LLMInsightsView(ctk.CTkFrame):
         # Streaming state
         self._streaming_result: LLMAnalysisResult | None = None
         self._current_target = "unknown"
+        self._active_provider_name = self._pipeline.provider.name
         self._last_prompt = ""
         self._last_raw_response = ""
+        self._stream_gen = 0
         self._build()
         self.after(100, self._load_config)
 
@@ -1088,29 +943,25 @@ class LLMInsightsView(ctk.CTkFrame):
         cmp_provider: str = "Mock (offline)",
         cmp_key: str = "",
     ) -> None:
+        effective_model = _normalize_gemini_model(model) if provider_name == "Gemini" else model
         self._cfg_provider = provider_name
         self._cfg_key = key
-        self._cfg_model = model
+        self._cfg_model = effective_model
         self._cfg_system_prompt = system_prompt
         self._cfg_cmp_provider = cmp_provider
         self._cfg_cmp_key = cmp_key
 
-        if provider_name == "OpenAI":
-            prov: LLMProvider = OpenAIProvider(key, model or "gpt-4o")
-        elif provider_name == "Gemini":
-            prov = GeminiProvider(key, model or "gemini-1.5-flash")
-        else:
-            prov = MockLLMProvider()
-
+        prov = _build_provider(provider_name, key, effective_model)
+        self._active_provider_name = prov.name
         self._pipeline = LLMAnalysisPipeline(prov)
         self._status_var.set(f"Provider set: {prov.name}")
-        self._save_config(provider_name, key, model, system_prompt, cmp_provider, cmp_key)
+        self._save_config(provider_name, key, effective_model, system_prompt, cmp_provider, cmp_key)
 
     def _load_config(self) -> None:
         if not _CONFIG_PATH.exists():
             return
         try:
-            cfg: dict[str, Any] = json.loads(_CONFIG_PATH.read_text())
+            cfg: dict[str, Any] = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return
         provider = cfg.get("provider", "Mock (offline)")
@@ -1131,7 +982,8 @@ class LLMInsightsView(ctk.CTkFrame):
         cmp_key: str = "",
     ) -> None:
         try:
-            _CONFIG_PATH.write_text(
+            atomic_write_text(
+                _CONFIG_PATH,
                 json.dumps(
                     {
                         "provider": provider,
@@ -1142,7 +994,8 @@ class LLMInsightsView(ctk.CTkFrame):
                         "cmp_key": cmp_key,
                     },
                     indent=2,
-                )
+                ),
+                mode=0o600,
             )
         except OSError:
             pass
@@ -1154,13 +1007,17 @@ class LLMInsightsView(ctk.CTkFrame):
 
     def _load_from_history(self, prompt: str, response: str) -> None:
         """Re-display a historical Q&A pair."""
+        self._stream_gen += 1
         self._prompt_text.configure(state="normal")
         self._prompt_text.delete("1.0", "end")
         self._prompt_text.insert("end", prompt)
         self._result_text.delete("1.0", "end")
         self._result_text.insert("end", response)
+        self._last_prompt = prompt
+        self._last_raw_response = response
+        parsed = _parse_llm_response(response, self._active_provider_name)
+        self._display_result(parsed)
         self._status_var.set("Loaded from history.")
-        self._submit_btn.configure(state="normal")
 
     # ── Context loading ──────────────────────────────────────────────────────
 
@@ -1242,21 +1099,39 @@ class LLMInsightsView(ctk.CTkFrame):
             nmap_command=self._command_used,
         )
 
+    def _safe_after(self, callback: Callable[..., None], *args: Any) -> None:
+        try:
+            if self.winfo_exists():
+                self.after(0, callback, *args)
+        except tk.TclError:
+            pass
+
+    def _start_stream(self, prompt: str, status_message: str) -> None:
+        self._stream_gen += 1
+        gen = self._stream_gen
+        self._last_prompt = prompt
+        self._submit_btn.configure(state="disabled")
+        self._whats_next_btn.configure(state="disabled")
+        self._status_var.set(status_message)
+        self._result_text.delete("1.0", "end")
+        self._badge_frame.grid_remove()
+        self._port_frame.grid_remove()
+        pipeline = self._pipeline
+        history = list(self._conversation_history)
+        system_prompt = self._cfg_system_prompt
+        threading.Thread(
+            target=self._async_stream,
+            args=(prompt, gen, pipeline, history, system_prompt),
+            daemon=True,
+        ).start()
+
     def _run_submit(self) -> None:
         """Read the (possibly edited) prompt and send it to the LLM."""
         prompt = self._prompt_text.get("1.0", "end").strip()
         if not prompt:
             self._status_var.set("Prompt is empty — add scan context first.")
             return
-        self._last_prompt = prompt
-        self._submit_btn.configure(state="disabled")
-        self._whats_next_btn.configure(state="disabled")
-        self._status_var.set("Streaming…")
-        # Clear result area and start streaming
-        self._result_text.delete("1.0", "end")
-        self._badge_frame.grid_remove()
-        self._port_frame.grid_remove()
-        threading.Thread(target=self._async_stream, args=(prompt,), daemon=True).start()
+        self._start_stream(prompt, "Streaming…")
 
     def _run_next_steps(self) -> None:
         """Build and immediately send a follow-up next-steps prompt."""
@@ -1265,52 +1140,82 @@ class LLMInsightsView(ctk.CTkFrame):
             return
         req = self._build_request()
         prompt = _build_prompt(req, context="next_steps")
-        self._last_prompt = prompt
-        self._whats_next_btn.configure(state="disabled")
-        self._status_var.set("Generating next-steps guidance…")
-        self._result_text.delete("1.0", "end")
-        threading.Thread(target=self._async_stream, args=(prompt,), daemon=True).start()
+        self._start_stream(prompt, "Generating next-steps guidance…")
 
-    def _async_stream(self, prompt: str) -> None:
+    def _async_stream(
+        self,
+        prompt: str,
+        gen: int,
+        pipeline: LLMAnalysisPipeline,
+        history: list[dict[str, str]],
+        system_prompt: str,
+    ) -> None:
         loop = asyncio.new_event_loop()
         collected: list[str] = []
 
         def on_token(tok: str) -> None:
             collected.append(tok)
-            self.after(0, self._append_stream_token, tok)
+            self._safe_after(self._append_stream_token, tok, gen)
 
         try:
             result = loop.run_until_complete(
-                self._pipeline.stream_raw(
+                pipeline.stream_raw(
                     prompt,
-                    history=list(self._conversation_history),
+                    history=history,
                     on_token=on_token,
-                    system_prompt=self._cfg_system_prompt,
+                    system_prompt=system_prompt,
                 )
+            )
+            raw = "".join(collected) or result.summary
+        except Exception as exc:
+            raw = f"[Streaming error] {exc}"
+            result = LLMAnalysisResult(
+                provider=self._active_provider_name,
+                summary=raw,
+                risk_level="low",
+                recommendations=[],
             )
         finally:
             loop.close()
 
-        self._last_raw_response = "".join(collected)
-        self.after(0, self._on_stream_done, result)
+        self._safe_after(self._on_stream_done, result, prompt, raw, gen)
 
-    def _append_stream_token(self, tok: str) -> None:
+    def _append_stream_token(self, tok: str, gen: int | None = None) -> None:
+        if gen is not None and gen != self._stream_gen:
+            return
         try:
+            if not self.winfo_exists():
+                return
             self._result_text.insert("end", tok)
             self._result_text.see("end")
-        except Exception:
+        except tk.TclError:
             pass
 
-    def _on_stream_done(self, result: LLMAnalysisResult) -> None:
+    def _on_stream_done(
+        self,
+        result: LLMAnalysisResult,
+        prompt: str | None = None,
+        raw: str | None = None,
+        gen: int | None = None,
+    ) -> None:
+        if gen is not None and gen != self._stream_gen:
+            return
+        if not self.winfo_exists():
+            return
+        used_prompt = self._last_prompt if prompt is None else prompt
+        raw_text = self._last_raw_response if raw is None else raw
+        self._last_prompt = used_prompt
+        self._last_raw_response = raw_text
+
         # Update conversation history with Q&A pair.
-        self._conversation_history.append({"role": "user", "content": self._last_prompt})
-        self._conversation_history.append({"role": "assistant", "content": self._last_raw_response})
+        self._conversation_history.append({"role": "user", "content": used_prompt})
+        self._conversation_history.append({"role": "assistant", "content": raw_text})
 
         # Save to persistent history.
         self._history_store.add(
             target=self._current_target,
-            prompt=self._last_prompt,
-            response=self._last_raw_response,
+            prompt=used_prompt,
+            response=raw_text,
             provider=result.provider,
             risk_level=result.risk_level,
         )
@@ -1373,7 +1278,7 @@ class LLMInsightsView(ctk.CTkFrame):
             badges.append((cve.upper(), "#c0603a"))
 
         # CVSS scores
-        for score_str in re.findall(r"CVSS[v\s:]+(\d+\.?\d*)", raw, re.IGNORECASE):
+        for score_str in _extract_cvss_scores(raw):
             score = float(score_str)
             if score >= 9.0:
                 col = "#8e44ad"
@@ -1446,13 +1351,14 @@ class LLMInsightsView(ctk.CTkFrame):
             font=FONT_SMALL, text_color=TEXT_MUTED,
         ).pack(side="left", padx=(0, PAD))
 
-        if self._on_jump_to_dashboard is not None:
+        jump_cb = self._on_jump_to_dashboard
+        if jump_cb is not None:
             ctk.CTkButton(
                 self._port_frame,
                 text="🔗  Jump to Dashboard",
                 fg_color="#1a3a5a", hover_color="#2a5a7a",
                 corner_radius=BTN_CORNER, width=160,
-                command=lambda ports=port_nums: self._on_jump_to_dashboard(ports),
+                command=lambda ports=port_nums, cb=jump_cb: cb(ports),
             ).pack(side="left")
 
         self._port_frame.grid()  # show the port row
@@ -1471,10 +1377,11 @@ class LLMInsightsView(ctk.CTkFrame):
         if not text:
             self._status_var.set("Nothing to export yet.")
             return
+        safe_target = re.sub(r"[^A-Za-z0-9._-]+", "_", self._current_target or "unknown").strip("._") or "unknown"
         path = filedialog.asksaveasfilename(
             defaultextension=".md",
             filetypes=[("Markdown files", "*.md"), ("Text files", "*.txt"), ("All files", "*")],
-            initialfile=f"redscan_analysis_{self._current_target}.md",
+            initialfile=f"redscan_analysis_{safe_target}.md",
             title="Export Analysis",
         )
         if not path:

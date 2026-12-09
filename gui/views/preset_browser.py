@@ -19,14 +19,15 @@ Import / Export — toolbar buttons allow sharing preset packs as JSON files.
 """
 from __future__ import annotations
 
+import json
 import tkinter as tk
-from typing import Callable
 from pathlib import Path
+from typing import Callable
 
 import customtkinter as ctk
 
 from gui.styles import (
-    AGG_COLORS, ACCENT, ACCENT_HOVER, BG_CARD, BG_SECONDARY, BORDER_W,
+    AGG_COLORS, ACCENT, ACCENT_HOVER, BG_CARD, BORDER_W,
     BTN_CORNER, CARD_CORNER, FONT_BODY, FONT_H1, FONT_H2, FONT_SMALL,
     PAD, PAD_S, TEXT_MUTED, TEXT_PRIMARY,
 )
@@ -36,7 +37,7 @@ from redscan.preset_library import (
 )
 from redscan.favourites import _favourites
 from redscan.preset_io import (
-    CommunityPresetStore, export_presets, import_presets, _community_store,
+    export_presets, import_presets, _community_store,
 )
 
 _VIRTUAL_FAVOURITES = "⭐ Favourites"
@@ -217,10 +218,13 @@ class PresetCard(ctk.CTkFrame):
         dlg = ctk.CTkToplevel(self)
         dlg.title(f"Script Arguments — {preset.name}")
         dlg.geometry("520x340")
-        def _apply():
-            try: dlg.transient(self.winfo_toplevel())
-            except: pass
-            dlg.grab_set()
+        def _apply() -> None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.transient(self.winfo_toplevel())
+                    dlg.grab_set()
+            except tk.TclError:
+                pass
         dlg.after(100, _apply)
 
         ctk.CTkLabel(
@@ -367,6 +371,7 @@ class PresetBrowserView(ctk.CTkFrame):
         # Cache: category → list of ScanPreset (populated lazily)
         self._grouped = get_by_category()
         self._current_category: str | None = None
+        self._suppress_search_trace = False
         self._build()
 
     # ── Initial build ────────────────────────────────────────────────────────
@@ -440,9 +445,17 @@ class PresetBrowserView(ctk.CTkFrame):
 
     # ── Landing page ─────────────────────────────────────────────────────────
 
+    def _clear_search_quietly(self) -> None:
+        if self._search_var.get():
+            self._suppress_search_trace = True
+            try:
+                self._search_var.set("")
+            finally:
+                self._suppress_search_trace = False
+
     def _show_landing(self) -> None:
         self._current_category = None
-        self._search_var.set("")
+        self._clear_search_quietly()
         self._back_btn.pack_forget()
         self._title_lbl.configure(text="Preset Library")
         self._clear_scroll()
@@ -494,7 +507,7 @@ class PresetBrowserView(ctk.CTkFrame):
 
     def _show_category(self, category: str) -> None:
         self._current_category = category
-        self._search_var.set("")
+        self._clear_search_quietly()
         icon = CATEGORY_ICONS.get(category, "📂")
         self._title_lbl.configure(text=f"{icon}  {category}")
         self._back_btn.pack(side="left", padx=(PAD_S, 0))
@@ -516,6 +529,8 @@ class PresetBrowserView(ctk.CTkFrame):
     # ── Search results page ───────────────────────────────────────────────────
 
     def _on_search_change(self, *_: object) -> None:
+        if self._suppress_search_trace:
+            return
         query = self._search_var.get().strip().lower()
         if not query:
             if self._current_category:
@@ -604,7 +619,7 @@ class PresetBrowserView(ctk.CTkFrame):
             return
         try:
             presets = import_presets(Path(path))
-        except (OSError, ValueError, __import__("json").JSONDecodeError) as exc:
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
             messagebox.showerror("Import Failed", f"Could not import presets:\n{exc}")
             return
 
@@ -636,7 +651,10 @@ class PresetBrowserView(ctk.CTkFrame):
             presets = self._grouped.get(self._current_category, [])
         elif self._current_category == _VIRTUAL_FAVOURITES:
             fav_keys = _favourites.all()
-            presets = [p for p in PRESET_CATALOGUE if p.key in fav_keys]
+            presets = [
+                p for p in (list(PRESET_CATALOGUE) + _community_store.all())
+                if p.key in fav_keys
+            ]
         elif self._current_category == _VIRTUAL_IMPORTED:
             presets = _community_store.all()
         else:

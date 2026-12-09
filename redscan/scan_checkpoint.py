@@ -23,6 +23,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .utils import atomic_write_text
+
 
 class ScanCheckpoint:
     """Persist and restore scan progress to/from a JSON file."""
@@ -35,9 +37,7 @@ class ScanCheckpoint:
     def save(self, results: list[dict[str, Any]]) -> None:
         """Overwrite the checkpoint file with *results* (serialisable dicts)."""
         try:
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(results, indent=2))
-            tmp.replace(self._path)
+            atomic_write_text(self._path, json.dumps(results, indent=2))
         except OSError:
             pass  # Checkpoint is best-effort; don't crash the scan
 
@@ -46,7 +46,7 @@ class ScanCheckpoint:
         if not self._path.exists():
             return None
         try:
-            data = json.loads(self._path.read_text())
+            data = json.loads(self._path.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 return data
         except (OSError, json.JSONDecodeError):

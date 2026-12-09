@@ -32,11 +32,13 @@ Port-input gating
 
 from __future__ import annotations
 
-import os
+import ipaddress
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Literal
+
+from .utils import is_privileged_user
 
 # ---------------------------------------------------------------------------
 # Types
@@ -83,47 +85,88 @@ class ConflictRule:
 # Helpers
 # ---------------------------------------------------------------------------
 
-_IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$")
-
 # Flags that embed their own port range — external port input must be disabled.
 _SELF_PORTING_FLAGS = {"-p-", "-F", "--top-ports"}
 
 # Flags that require raw sockets (need root/admin).
-_RAW_SOCKET_FLAGS = {"-sS", "-sU", "-O", "-f", "-sX", "-sF", "-sN", "-sA",
+_RAW_SOCKET_FLAGS = {"-sS", "-sU", "-O", "-f", "-ff", "--mtu", "-sX", "-sF", "-sN", "-sA",
                      "-sW", "-sI", "-sY", "-sO", "-PR"}
 
 # Flags that disable the port-scan phase entirely.
 _NO_PORT_SCAN_FLAGS = {"-sn"}
 
+# Flags that consume the immediately following argument token when specified
+# as two separate tokens (e.g. ["-p", "80,443"] or ["--mtu", "24"]).
+# Boolean flags (-sV, -sC, -sT, -f, -Pn, -O, ...) MUST NOT be in this set so
+# removing them right before a target never deletes the target!
+_VALUE_TAKING_FLAGS: frozenset[str] = frozenset({
+    "-p", "--top-ports", "--mtu", "-D", "--script", "--script-args",
+    "--min-rate", "--max-rate", "--max-retries", "--host-timeout",
+    "--data-length", "--spoof-mac", "--scan-delay", "--max-scan-delay",
+    "--version-intensity", "-oN", "-oX", "-oG", "-oA", "-sI", "-iL",
+    "--exclude", "--excludefile", "-S", "-e", "--source-port", "-g",
+})
+
+
+def _is_compact_p_flag(tok: str) -> bool:
+    """Return True for compact port flags like '-p80,443', '-pT:80', '-pU:53'."""
+    if not tok.startswith("-p") or tok == "-p" or tok == "-p-":
+        return False
+    rest = tok[2:]
+    return bool(rest) and (rest[0].isdigit() or rest[0] in ("T", "U", "S"))
+
+
+def _flag_base(tok: str) -> str:
+    """Return canonical flag name (stripping '=value' or compact '-p<ports>')."""
+    if "=" in tok and tok.startswith("--"):
+        return tok.split("=", 1)[0]
+    if _is_compact_p_flag(tok):
+        return "-p"
+    return tok
+
 
 def _is_ip_or_localhost(target: str) -> bool:
-    return bool(_IP_RE.match(target)) or target.lower() in ("localhost", "127.0.0.1")
+    cleaned = target.strip()
+    if not cleaned:
+        return False
+    if cleaned.lower() in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        ipaddress.ip_network(cleaned, strict=False)
+        return True
+    except ValueError:
+        return False
 
 
 def _flags(cmd: _CMD) -> set[str]:
-    """Return the set of flag-like tokens in the command (start with '-')."""
-    return {tok for tok in cmd if tok.startswith("-")}
+    """Return the set of normalized flag-like tokens in the command."""
+    return {_flag_base(tok) for tok in cmd if tok.startswith("-")}
 
 
 def _has_flag(cmd: _CMD, *flags: str) -> bool:
     f = _flags(cmd)
-    return any(fl in f for fl in flags)
+    return any(_flag_base(fl) in f for fl in flags)
 
 
 def _remove_flags(cmd: _CMD, *to_remove: str) -> _CMD:
-    """Return a new command list with the given flags and their immediately
-    following non-flag argument removed."""
+    """Return a new command list with the given flags removed.
+
+    Only flags in ``_VALUE_TAKING_FLAGS`` consume an immediately following
+    non-flag argument token; boolean flags never consume the next token.
+    """
+    remove_set = set(to_remove)
     result: _CMD = []
     skip_next = False
     for i, tok in enumerate(cmd):
         if skip_next:
             skip_next = False
             continue
-        if tok in to_remove:
-            # If the next token is the flag's value (not itself a flag), drop it.
-            nxt = cmd[i + 1] if i + 1 < len(cmd) else ""
-            if nxt and not nxt.startswith("-"):
-                skip_next = True
+        base = _flag_base(tok)
+        if tok in remove_set or base in remove_set:
+            if tok in _VALUE_TAKING_FLAGS and "=" not in tok:
+                nxt = cmd[i + 1] if i + 1 < len(cmd) else ""
+                if nxt and not nxt.startswith("-"):
+                    skip_next = True
             continue
         result.append(tok)
     return result
@@ -177,6 +220,22 @@ def _normalize_command(cmd: _CMD) -> _CMD:
             seen.add(tok)
         out.append(tok)
     return out
+
+
+def _extract_min_rate(cmd: _CMD) -> int | None:
+    for i, tok in enumerate(cmd):
+        if tok == "--min-rate" and i + 1 < len(cmd) and cmd[i + 1].isdigit():
+            return int(cmd[i + 1])
+        if tok.startswith("--min-rate="):
+            val = tok.split("=", 1)[1]
+            if val.isdigit():
+                return int(val)
+    return None
+
+
+def _has_min_rate_above(cmd: _CMD, threshold: int) -> bool:
+    rate = _extract_min_rate(cmd)
+    return rate is not None and rate > threshold
 
 
 # ---------------------------------------------------------------------------
@@ -256,15 +315,15 @@ DEFAULT_RULES: list[ConflictRule] = [
     ConflictRule(
         name="frag_with_connect_scan",
         check=lambda cmd, target, ports, root: (
-            _has_flag(cmd, "-f", "--mtu") and _has_flag(cmd, "-sT")
+            _has_flag(cmd, "-f", "-ff", "--mtu") and _has_flag(cmd, "-sT")
         ),
         severity="auto_fix",
         message=lambda cmd, target, ports, root: (
-            "[!] AUTO-FIX: Packet fragmentation ('-f' / '--mtu') is incompatible "
+            "[!] AUTO-FIX: Packet fragmentation ('-f' / '-ff' / '--mtu') is incompatible "
             "with TCP Connect scan ('-sT') because connect scans use OS sockets, "
             "not raw packets.  Fragmentation flags have been removed."
         ),
-        fix=lambda cmd: _remove_flags(cmd, "-f", "--mtu"),
+        fix=lambda cmd: _remove_flags(cmd, "-f", "-ff", "--mtu"),
     ),
 
     ConflictRule(
@@ -287,7 +346,7 @@ DEFAULT_RULES: list[ConflictRule] = [
         # --top-ports N and -p <range> are mutually exclusive; nmap uses the
         # last-specified, but it's almost always a mistake.  Drop --top-ports.
         check=lambda cmd, target, ports, root: (
-            "--top-ports" in cmd and _has_flag(cmd, "-p", "-p-", "-F")
+            _has_flag(cmd, "--top-ports") and _has_flag(cmd, "-p", "-p-", "-F")
         ),
         severity="auto_fix",
         message=lambda cmd, target, ports, root: (
@@ -430,7 +489,7 @@ DEFAULT_RULES: list[ConflictRule] = [
     ConflictRule(
         name="script_with_host_discovery_only",
         check=lambda cmd, target, ports, root: (
-            _has_flag(cmd, "-sn") and "--script" in cmd
+            _has_flag(cmd, "-sn") and _has_flag(cmd, "--script")
         ),
         severity="warning",
         message=lambda cmd, target, ports, root: (
@@ -444,7 +503,7 @@ DEFAULT_RULES: list[ConflictRule] = [
     ConflictRule(
         name="decoy_with_connect_scan",
         check=lambda cmd, target, ports, root: (
-            "-D" in cmd and _has_flag(cmd, "-sT")
+            _has_flag(cmd, "-D") and _has_flag(cmd, "-sT")
         ),
         severity="warning",
         message=lambda cmd, target, ports, root: (
@@ -518,7 +577,7 @@ DEFAULT_RULES: list[ConflictRule] = [
         name="version_intensity_without_sv",
         # --version-intensity is only meaningful when -sV is active.
         check=lambda cmd, target, ports, root: (
-            "--version-intensity" in cmd and not _has_flag(cmd, "-sV", "-A")
+            _has_flag(cmd, "--version-intensity") and not _has_flag(cmd, "-sV", "-A")
         ),
         severity="warning",
         message=lambda cmd, target, ports, root: (
@@ -531,13 +590,7 @@ DEFAULT_RULES: list[ConflictRule] = [
         name="min_rate_high_stealth",
         # --min-rate with very high values defeats stealth scan strategies.
         check=lambda cmd, target, ports, root: (
-            "--min-rate" in cmd
-            and _has_flag(cmd, "-sX", "-sN", "-sF")
-            and any(
-                tok.isdigit() and int(tok) > 500
-                for i, tok in enumerate(cmd)
-                if i > 0 and cmd[i - 1] == "--min-rate"
-            )
+            _has_flag(cmd, "-sX", "-sN", "-sF") and _has_min_rate_above(cmd, 500)
         ),
         severity="warning",
         message=lambda cmd, target, ports, root: (
@@ -642,15 +695,7 @@ class ConflictManager:
             List of ``(severity, text)`` tuples for every triggered rule.
         """
         if is_root is None:
-            try:
-                is_root = os.geteuid() == 0
-            except AttributeError:
-                # Windows: check for admin privileges
-                try:
-                    import ctypes
-                    is_root = ctypes.windll.shell32.IsUserAnAdmin() != 0
-                except Exception:
-                    is_root = False
+            is_root = is_privileged_user()
 
         clean_cmd: list[str] = _normalize_command(list(cmd))
         messages: list[_INFO] = []
@@ -691,7 +736,7 @@ class ConflictManager:
 
         In all other cases the user should be allowed to specify a port range.
         """
-        flags = set(cmd)
+        flags = _flags(cmd)
         if flags & _NO_PORT_SCAN_FLAGS:
             return False
         if flags & _SELF_PORTING_FLAGS:
